@@ -1,0 +1,607 @@
+//! Playing: mpv opens at once with a loading screen and gets its stream through a file (ani.lua reads it), a small
+//! detached watcher process waits for mpv to close and then saves the position, marks the episode watched, syncs the
+//! trackers and starts the next episode when asked to. Other players (IINA, VLC, …) are started and forgotten.
+
+use crate::config::{cfg, die, info, status, var, LOAD_FILE};
+use crate::episodes::{self, Mode};
+use crate::model::{is_cine, select_quality, Ep, Stream, SubCand};
+use crate::state;
+use crate::util::{self, fnum, which, write_atomic};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+/// maps a friendly name (mpv, iina, vlc, syncplay) to the command; anything else is used as given
+pub fn resolve_player(name: &str) -> String {
+    let first = |c: &[&str]| c.iter().find_map(|x| which(x));
+    let home = std::env::var("HOME").unwrap_or_default();
+    match name {
+        "iina" => first(&["iina-cli", "/Applications/IINA.app/Contents/MacOS/iina-cli", "iina"]).unwrap_or_else(|| die("IINA not found (brew install --cask iina)")),
+        "mpv" => first(&["mpv", "/Applications/mpv.app/Contents/MacOS/mpv", "/opt/homebrew/bin/mpv", "/usr/local/bin/mpv"]).unwrap_or_else(|| die("mpv not found")),
+        "vlc" => first(&["vlc", "/Applications/VLC.app/Contents/MacOS/VLC"]).unwrap_or_else(|| die("VLC not found")),
+        "syncplay" => first(&["syncplay", "/Applications/Syncplay.app/Contents/MacOS/syncplay"]).unwrap_or_else(|| die("Syncplay not found")),
+        "" => die("--player needs a name: mpv, iina, vlc, syncplay or a command"),
+        other => {
+            let _ = home;
+            other.to_string()
+        }
+    }
+}
+
+/// mpv first: skip, resume and finish detection need it
+pub fn default_player() -> String {
+    if let Some(p) = var("ANI_CLI_PLAYER") {
+        return resolve_player(&p);
+    }
+    let cands: &[&str] = if cfg!(target_os = "macos") {
+        &["mpv", "/Applications/mpv.app/Contents/MacOS/mpv", "/opt/homebrew/bin/mpv", "iina", "/Applications/IINA.app/Contents/MacOS/iina-cli", "vlc", "/Applications/VLC.app/Contents/MacOS/VLC"]
+    } else {
+        &["mpv", "vlc"]
+    };
+    cands.iter().find_map(|c| which(c)).unwrap_or_else(|| die("No player found. Looked for mpv, iina and vlc"))
+}
+
+fn base_name(p: &str) -> String {
+    Path::new(p).file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+pub fn is_mpv(p: &str) -> bool {
+    base_name(p).contains("mpv") && !p.contains("flatpak")
+}
+
+/// started in its own session, so it outlives the terminal (and Raycast)
+fn detach(c: &mut Command) -> &mut Command {
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            c.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0000_0008 | 0x0000_0200); // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    }
+    c
+}
+
+pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let r = unsafe { libc::kill(pid as i32, 0) };
+        r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        use sysinfo::{Pid, ProcessesToUpdate, System};
+        let mut s = System::new();
+        let p = Pid::from_u32(pid);
+        s.refresh_processes(ProcessesToUpdate::Some(&[p]), true);
+        s.process(p).is_some()
+    }
+}
+
+/// a log per player (the last 5 are kept): when a player hangs, its log shows where it stopped
+fn log_arg() -> String {
+    let dir = cfg().c("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut logs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("mpv-"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    logs.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, p) in logs.iter().skip(4) {
+        let _ = std::fs::remove_file(p);
+    }
+    let st = util::stamp().replace(['-', ':'], "").replace(' ', "-");
+    format!("--log-file={}", dir.join(format!("mpv-{st}-{}.log", std::process::id())).display())
+}
+
+/// everything a playback needs to know
+#[derive(Clone)]
+pub struct Ctx {
+    pub id: String,
+    pub title: String,
+    pub mode: String,
+    pub quality: String,
+    pub player: String,
+    pub no_detach: bool,
+    pub skip_intro: bool,
+    pub resume: bool,
+    pub extra: Vec<String>,
+    pub list: Vec<Ep>,
+}
+
+impl Ctx {
+    fn nums(&self) -> Vec<String> {
+        episodes::nums(&self.list)
+    }
+}
+
+/// "episode 5", "Show S1E2" or the movie
+pub fn media_label(id: &str, title: &str, ep: &str) -> String {
+    if id.starts_with("mv-") {
+        title.to_string()
+    } else if id.starts_with("tv-") {
+        format!("{title} {}", episodes::se_label(id, ep))
+    } else {
+        format!("episode {ep}")
+    }
+}
+
+/// the player title: "Show Episode 5 · filler", "Show · S1E2 · Name" or "Movie (2021)"
+fn media_title(c: &Ctx, ep: &str) -> String {
+    let meta_title = || episodes::meta(&c.id).into_iter().find(|m| m.0 == ep).map(|m| m.2).unwrap_or_default();
+    let fallback = format!("{} Episode {ep}{}", c.title, episodes::filler_note(&c.id, ep));
+    let t = if c.id.starts_with("mv-") {
+        episodes::meta(&c.id).first().map(|m| m.2.clone()).unwrap_or_default()
+    } else if c.id.starts_with("tv-") {
+        let m = meta_title();
+        if m.is_empty() { String::new() } else { format!("{} · {m}", c.title) }
+    } else {
+        fallback.clone()
+    };
+    if t.is_empty() { fallback } else { t }
+}
+
+fn anime_stream(c: &Ctx, ep: &str, mode: &str) -> Option<Stream> {
+    match crate::model::prov_of(&c.id) {
+        "miruro" => crate::miruro::stream(&c.id, ep, mode, &c.title),
+        _ => crate::hianime::stream(&c.list, ep, mode),
+    }
+}
+
+/// finds the stream (retries once; anime falls back to the other audio track when the chosen one has none)
+fn get_stream(c: &mut Ctx, ep: &str) -> (Stream, String) {
+    status("finding a stream");
+    let s = if is_cine(&c.id) {
+        crate::cine::stream(&c.id, ep).or_else(|| crate::cine::stream(&c.id, ep)).unwrap_or_else(|| {
+            die(&format!("No stream found for {} (the stream hosts did not answer, try again later)", media_label(&c.id, &c.title, ep)))
+        })
+    } else {
+        match anime_stream(c, ep, &c.mode.clone()).or_else(|| anime_stream(c, ep, &c.mode.clone())) {
+            Some(s) => s,
+            None => {
+                let other = if c.mode == "dub" { "sub" } else { "dub" };
+                crate::config::warn(&format!("No {} sources for episode {ep}, trying {other}", c.mode));
+                let s = anime_stream(c, ep, other).unwrap_or_else(|| die(&format!("No sources found for {}!", c.mode)));
+                c.mode = other.to_string();
+                s
+            }
+        }
+    };
+    info(&format!("{} links fetched{}", s.note, if is_cine(&c.id) { String::new() } else { format!(" ({})", c.mode) }));
+    let link = select_quality(&s.links, &c.quality).unwrap_or_else(|| die("Episode is released, but no valid sources!"));
+    (s, link)
+}
+
+/// downloads the first subtitle candidate (in order) that answers with a real subtitle file, at most 6 at once.
+/// The player adds it as soon as `<load>.sub` names it (an empty file means none)
+fn fetch_subs(load: &Path, cands: &[SubCand], referer: &str) {
+    let list: Vec<SubCand> = cands.iter().filter(|c| !c.url.is_empty()).take(6).cloned().collect();
+    let got: Vec<Option<String>> = std::thread::scope(|s| {
+        let h: Vec<_> = list
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                s.spawn(move || {
+                    let r = crate::http::get(&c.url).header("Origin", &c.origin).referer(if c.referer.is_empty() { referer } else { &c.referer }).timeout(8.0).send().ok()?;
+                    if !r.ok() || !r.body.contains("-->") {
+                        return None;
+                    }
+                    let mut p = load.as_os_str().to_owned();
+                    p.push(format!(".vtt.{}", i + 1));
+                    std::fs::write(&p, &r.body).ok()?;
+                    Some(PathBuf::from(p).to_string_lossy().to_string())
+                })
+            })
+            .collect();
+        h.into_iter().map(|x| x.join().ok().flatten()).collect()
+    });
+    let chosen = got.into_iter().flatten().next().unwrap_or_default();
+    write_atomic(&with_ext(load, ".sub"), &chosen);
+}
+
+fn with_ext(p: &Path, ext: &str) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(ext);
+    PathBuf::from(s)
+}
+
+fn script_args(app: &Path, opts: &str) -> Vec<String> {
+    let mut a = Vec::new();
+    if var("ANI_CLI_MPV_UI").as_deref() != Some("0") && app.join("mpv-ui").is_dir() {
+        a.push(format!("--config-dir={}", app.join("mpv-ui").display()));
+    }
+    a.push(format!("--script={}", app.join("ani.lua").display()));
+    a.push(format!("--script-opts={opts}"));
+    a
+}
+
+fn spawn(c: &Ctx, args: &[String], wait: bool) -> Child {
+    let mut cmd = Command::new(&c.player);
+    cmd.args(args);
+    if !wait {
+        detach(&mut cmd);
+    }
+    cmd.spawn().unwrap_or_else(|e| die(&format!("Could not start {}: {e}", c.player)))
+}
+
+/// what the watcher needs once mpv is up
+fn watch_state(c: &Ctx, ep: &str, s: &Stream, report: &Path, load: Option<&Path>, pid: u32) -> Value {
+    json!({
+        "id": c.id, "title": c.title, "ep": ep, "mode": c.mode, "quality": c.quality, "player": c.player, "no_detach": c.no_detach,
+        "mal_id": s.mal_id, "report": report, "load": load, "pid": pid, "referer": s.referer,
+        "subs": s.sub_cands.iter().map(|x| json!({ "origin": x.origin, "referer": x.referer, "url": x.url })).collect::<Vec<_>>(),
+        "sub": s.sub,
+    })
+}
+
+fn start_watcher(state: &Value, report: &Path) {
+    let f = with_ext(report, ".state");
+    write_atomic(&f, &state.to_string());
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ani"));
+    let _ = detach(Command::new(exe).arg("--_after").arg(&f)).spawn();
+}
+
+/// plays one episode. `wait`: stay until the player closes (--no-detach, and every episode but the last of a range)
+pub fn play_episode(c: &mut Ctx, ep: &str, wait: bool) {
+    let app = cfg().app_dir.clone();
+    let mpv = is_mpv(&c.player);
+    let wait = wait || c.no_detach;
+    let title = media_title(c, ep);
+    if var("ANI_CLI_LOG").as_deref() != Some("0") && which("logger").is_some() && !matches!(c.player.as_str(), "debug" | "download") {
+        let _ = Command::new("logger").args(["-t", "ani-cli", &format!("{} {ep}", c.title)]).status();
+    }
+    let start = if mpv && c.resume { state::progress_get(&c.id, ep) } else { None };
+    if let Some(s) = start {
+        info(&format!("Resuming at {}", util::mmss(s as f64)));
+    }
+    let run = cfg().c("run");
+    let _ = std::fs::create_dir_all(&run);
+    let tag = format!("{}.{}", std::process::id(), ep.replace(['/', '\\'], "_"));
+    let report = run.join(format!("{tag}.pos"));
+    let early = mpv && var("ANI_CLI_EARLY_PLAYER").as_deref() != Some("0") && app.as_ref().map(|a| a.join("ani.lua").is_file()).unwrap_or(false);
+
+    // mpv: the window opens now (loading screen) and the stream follows as soon as it is found
+    let mut child: Option<Child> = None;
+    let mut load: Option<PathBuf> = None;
+    if early {
+        let app = app.as_ref().unwrap();
+        let lf = run.join(format!("{tag}.load"));
+        for x in [&report, &lf, &with_ext(&lf, ".skip"), &with_ext(&lf, ".sub")] {
+            let _ = std::fs::remove_file(x);
+        }
+        status("starting the player");
+        let mut a = vec![format!("--force-media-title={title}"), "--idle=yes".into(), "--force-window=immediate".into(), "--autofit=70%x70%".into(), log_arg()];
+        a.extend(script_args(app, &format!("ani-load={},ani-report={},ani-state={}", lf.display(), report.display(), cfg().auto_state.display())));
+        a.extend(c.extra.clone());
+        child = Some(spawn(c, &a, wait));
+        *LOAD_FILE.lock().unwrap() = Some(lf.clone());
+        load = Some(lf);
+    }
+
+    let (s, link) = get_stream(c, ep);
+    let start_s = start.map(|x| x.to_string()).unwrap_or_default();
+
+    if let Some(lf) = &load {
+        let body = format!("link={link}\nreferrer={}\nhdr={}\naudio={}\nstart={start_s}\nua={}\nopts={}\n", s.referer, s.hdr, s.audio, s.ua, s.opts);
+        write_atomic(lf, &body);
+        *LOAD_FILE.lock().unwrap() = None;
+    }
+    let pid = child.as_ref().map(|c| c.id()).unwrap_or(0);
+    // the subtitles are fetched on the side (a slow host must not hold the video back)
+    let mut sub_thread = None;
+    if let Some(lf) = &load {
+        if wait {
+            let (lf, cands, referer) = (lf.clone(), sub_list(&s), s.referer.clone());
+            sub_thread = Some(std::thread::spawn(move || fetch_subs(&lf, &cands, &referer)));
+        } else {
+            start_watcher(&watch_state(c, ep, &s, &report, Some(lf), pid), &report);
+        }
+    }
+    let skip = if mpv && c.skip_intro && !s.mal_id.is_empty() { crate::trackers::aniskip(&s.mal_id, ep) } else { String::new() };
+    if let Some(lf) = &load {
+        write_atomic(&with_ext(lf, ".skip"), &skip);
+    }
+
+    let mut has_report = false;
+    if !early {
+        status("starting the player");
+        match c.player.as_str() {
+            "debug" => {
+                println!("All links:\n{}\nSelected link:\n{link}\nAudio:\n{}\nSubtitles:\n{}\nMAL id: {}\nSkip: {skip}\nResume: {start_s}", s.links.iter().map(|l| format!("{} >{}", l.0, l.1)).collect::<Vec<_>>().join("\n"), s.audio, s.sub, s.mal_id);
+                return;
+            }
+            "download" => {
+                download(&link, &title, &s);
+                return;
+            }
+            _ => {}
+        }
+        let mut a: Vec<String> = Vec::new();
+        let p = base_name(&c.player);
+        if mpv {
+            a.push(format!("--referrer={}", s.referer));
+            if !s.hdr.is_empty() {
+                a.push(format!("--http-header-fields={}", s.hdr));
+            }
+            a.push(format!("--force-media-title={title}"));
+            a.push(log_arg());
+            if !s.audio.is_empty() {
+                a.push(format!("--audio-file={}", s.audio));
+            }
+            if !s.sub.is_empty() {
+                a.push(format!("--sub-file={}", s.sub));
+            }
+            if !start_s.is_empty() {
+                a.push(format!("--start={start_s}"));
+            }
+            if !s.ua.is_empty() {
+                a.push(format!("--user-agent={}", s.ua));
+            }
+            a.extend(s.opts.split('|').filter(|o| !o.is_empty()).map(|o| format!("--{o}")));
+            if let Some(app) = app.as_ref().filter(|a| a.join("ani.lua").is_file()) {
+                a.extend(script_args(app, &format!("ani-skip={skip},ani-report={},ani-state={}", report.display(), cfg().auto_state.display())));
+                has_report = true;
+            }
+            a.extend(c.extra.clone());
+            a.push(link.clone());
+        } else if p.contains("iina") {
+            // mpv splits file lists on ':', so the urls have to be escaped for IINA
+            let esc = |x: &str| x.replace(':', "\\:");
+            a.push(format!("--mpv-referrer={}", s.referer));
+            if !s.hdr.is_empty() {
+                a.push(format!("--mpv-http-header-fields={}", s.hdr));
+            }
+            if !s.audio.is_empty() {
+                a.push(format!("--mpv-audio-files={}", esc(&s.audio)));
+            }
+            if !s.sub.is_empty() {
+                a.push(format!("--mpv-sub-files={}", esc(&s.sub)));
+            }
+            if let Some(st) = state::progress_get(&c.id, ep) {
+                a.push(format!("--mpv-start={st}"));
+            }
+            if !s.ua.is_empty() {
+                a.push(format!("--mpv-user-agent={}", s.ua));
+            }
+            a.extend(c.extra.clone());
+            a.push("--no-stdin".into());
+            // --keep-running only when no IINA is open yet (it would hang otherwise)
+            if !Command::new("pgrep").args(["-f", "IINA"]).stdout(Stdio::null()).status().map(|x| x.success()).unwrap_or(false) {
+                a.push("--keep-running".into());
+            }
+            a.push(format!("--mpv-force-media-title={title}"));
+            a.push(link.clone());
+        } else if p.contains("vlc") {
+            a.push(format!("--http-referrer={}", s.referer));
+            a.extend(c.extra.clone());
+            a.extend(["--play-and-exit".into(), format!("--meta-title={title}"), link.clone()]);
+            if !s.audio.is_empty() || !s.sub.is_empty() {
+                a.push(format!(":input-slave={}{}", if s.audio.is_empty() { String::new() } else { format!("{}#", s.audio) }, s.sub));
+            }
+        } else if p.contains("yncpla") {
+            a.extend(c.extra.clone());
+            a.extend([link.clone(), "--".into(), format!("--referrer={}", s.referer), format!("--force-media-title={title}")]);
+            if !s.sub.is_empty() {
+                a.push(format!("--sub-file={}", s.sub));
+            }
+        } else {
+            a.extend(c.extra.clone());
+            a.push(link.clone());
+        }
+        child = Some(spawn(c, &a, wait && mpv));
+    }
+    status("playing");
+
+    if !mpv {
+        // players that cannot report back count as watched when they start
+        state::watched_add(&c.id, ep);
+        state::update_history(&c.id, ep, &c.title);
+        crate::trackers::track_progress(&s.mal_id, ep, &c.title);
+        return;
+    }
+    if early || has_report {
+        state::history_touch(&c.id, ep, &c.title, &c.nums());
+    } else {
+        state::update_history(&c.id, ep, &c.title);
+    }
+    let pid = child.as_ref().map(|c| c.id()).unwrap_or(pid);
+    if wait {
+        if let Some(mut ch) = child {
+            let _ = ch.wait();
+        }
+        if let Some(t) = sub_thread {
+            let _ = t.join();
+        }
+        if early || has_report {
+            let st = watch_state(c, ep, &s, &report, load.as_deref(), pid);
+            after_play(&st);
+        }
+    } else if !early && has_report {
+        start_watcher(&watch_state(c, ep, &s, &report, None, pid), &report);
+    }
+}
+
+fn sub_list(s: &Stream) -> Vec<SubCand> {
+    if s.sub_cands.is_empty() && !s.sub.is_empty() {
+        vec![SubCand { url: s.sub.clone(), ..Default::default() }]
+    } else {
+        s.sub_cands.clone()
+    }
+}
+
+/// the detached watcher (`ani --_after <state>`): fetches the subtitles, waits for mpv to close, then after_play
+pub fn watcher(state_file: &Path) -> ! {
+    let st: Value = util::read(state_file).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    let _ = std::fs::remove_file(state_file);
+    if st.is_null() {
+        std::process::exit(1);
+    }
+    if let Some(lf) = st["load"].as_str() {
+        let s = Stream {
+            sub: util::vstr(&st["sub"]),
+            sub_cands: st["subs"].as_array().into_iter().flatten().map(|x| SubCand { origin: util::vstr(&x["origin"]), referer: util::vstr(&x["referer"]), url: util::vstr(&x["url"]) }).collect(),
+            ..Default::default()
+        };
+        fetch_subs(Path::new(lf), &sub_list(&s), st["referer"].as_str().unwrap_or(""));
+    }
+    let pid = st["pid"].as_u64().unwrap_or(0) as u32;
+    while pid > 0 && pid_alive(pid) {
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    after_play(&st);
+    std::process::exit(0)
+}
+
+/// once the player has closed: position or watched, trackers, the next episode (n / b / auto-next)
+fn after_play(st: &Value) {
+    let s = |k: &str| util::vstr(&st[k]);
+    let (id, ep, title) = (s("id"), s("ep"), s("title"));
+    let report = PathBuf::from(s("report"));
+    if let Some(lf) = st["load"].as_str() {
+        let lf = Path::new(lf);
+        for e in [".skip", ".sub"] {
+            let _ = std::fs::remove_file(with_ext(lf, e));
+        }
+        let _ = std::fs::remove_file(lf);
+        for i in 1..=6 {
+            let _ = std::fs::remove_file(with_ext(lf, &format!(".vtt.{i}")));
+        }
+    }
+    let Some(r) = util::read(&report) else { return };
+    let _ = std::fs::remove_file(&report);
+    let f: Vec<&str> = r.trim_end_matches('\n').split('\t').collect();
+    let g = |i: usize| f.get(i).copied().unwrap_or("").to_string();
+    let (pos, dur, eof, act) = (g(0), g(1), g(2) == "1", g(3));
+    if fnum(&dur) > 0.0 {
+        let pct = (fnum(&pos) * 100.0 / fnum(&dur)) as i64;
+        if eof || pct as f64 >= cfg().complete_pct {
+            state::progress_set(&id, &ep, None);
+            state::watched_add(&id, &ep);
+            state::update_history(&id, &ep, &title);
+            crate::trackers::track_progress(&s("mal_id"), &ep, &title);
+            // Letterboxd has no public api to log with: the notification opens the film's page, ready to log
+            if id.starts_with("mv-") && !cfg().letterboxd_user.is_empty() {
+                let url = crate::letterboxd::info(&id).map(|v| util::vstr(&v["url"])).filter(|u| !u.is_empty()).unwrap_or_else(|| format!("https://letterboxd.com/imdb/{}/", id.trim_start_matches("mv-")));
+                crate::notify::notify_user(&format!("Finished {title}"), "Log it on Letterboxd", Some(&url));
+            }
+        } else {
+            state::progress_set(&id, &ep, Some((&pos, &dur)));
+        }
+    }
+    if !act.is_empty() {
+        play_neighbour(st, &act);
+    }
+}
+
+/// n / b in mpv, or auto-next at the end: start that episode once the player has closed
+fn play_neighbour(st: &Value, act: &str) {
+    let s = |k: &str| util::vstr(&st[k]);
+    let (id, ep) = (s("id"), s("ep"));
+    let quiet = act == "autonext";
+    let prev = act == "prev";
+    let list = episodes::list(&id, Mode::Stale, &s("title")).map(|l| episodes::nums(&l)).unwrap_or_default();
+    let Some(n) = episodes::neighbour(&id, &list, &ep, prev) else {
+        if !quiet {
+            crate::notify::notify_user("ani-cli", &format!("There is no {} episode (this is {ep})", if prev { "previous" } else { "next" }), None);
+        }
+        return;
+    };
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ani"));
+    let mut cmd = Command::new(exe);
+    cmd.args(["--id", &id, "--title", &s("title"), "-e", &n, &format!("--{}", s("mode")), "--player", &s("player")]);
+    let q = s("quality");
+    if !q.is_empty() && q != "best" {
+        cmd.args(["-q", &q]);
+    }
+    if st["no_detach"] == Value::Bool(true) {
+        let _ = cmd.arg("--no-detach").status();
+    } else {
+        let _ = detach(&mut cmd).spawn();
+    }
+}
+
+fn download(link: &str, title: &str, s: &Stream) {
+    let dir = var("ANI_CLI_DOWNLOAD_DIR").unwrap_or_else(|| ".".into());
+    let name: String = title.chars().map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    let base = Path::new(&dir).join(&name);
+    if !s.sub.is_empty() {
+        if let Some(t) = crate::http::get(&s.sub).referer(&s.referer).timeout(10.0).text() {
+            let _ = std::fs::write(with_ext(&base, ".vtt"), t);
+        }
+    }
+    let out = with_ext(&base, ".mp4");
+    if s.audio.is_empty() && which("yt-dlp").is_some() {
+        let mut c = Command::new("yt-dlp");
+        c.args(["--referer", &s.referer]);
+        if !s.hdr.is_empty() {
+            c.args(["--add-header", &s.hdr]);
+        }
+        let ok = c.args([link, "--no-skip-unavailable-fragments", "--fragment-retries", "infinite", "-N", "16", "-o"]).arg(&out).status().map(|x| x.success()).unwrap_or(false);
+        if ok {
+            return;
+        }
+    }
+    if which("ffmpeg").is_none() {
+        die("Neither yt-dlp nor ffmpeg found");
+    }
+    let mut c = Command::new("ffmpeg");
+    c.args(["-extension_picky", "0", "-referer", &s.referer]);
+    if !s.hdr.is_empty() {
+        c.args(["-headers", &s.hdr]);
+    }
+    c.args(["-loglevel", "error", "-stats", "-i", link]);
+    if !s.audio.is_empty() {
+        c.args(["-extension_picky", "0", "-referer", &s.referer, "-i", &s.audio]);
+    }
+    let _ = c.args(["-c", "copy"]).arg(&out).status();
+}
+
+/// force-closes ani's players (a frozen, black window that won't quit): only mpv started with this install's UI or
+/// script is touched. Prints {"closed": N}
+pub fn kill_player() -> Value {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
+    let Some(app) = cfg().app_dir.clone() else { return json!({ "closed": 0 }) };
+    let a = format!("--config-dir={}", app.join("mpv-ui").display());
+    let b = format!("--script={}", app.join("ani.lua").display());
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always));
+    let pids: Vec<sysinfo::Pid> = sys
+        .processes()
+        .iter()
+        .filter(|(_, p)| {
+            let n = p.name().to_string_lossy().to_lowercase();
+            let cmd: Vec<String> = p.cmd().iter().map(|x| x.to_string_lossy().to_string()).collect();
+            (n == "mpv" || n == "mpv.exe") && cmd.iter().any(|x| *x == a || *x == b)
+        })
+        .map(|(pid, _)| *pid)
+        .collect();
+    for pid in &pids {
+        if let Some(p) = sys.process(*pid) {
+            if p.kill_with(Signal::Term).is_none() {
+                p.kill();
+            }
+        }
+    }
+    if !pids.is_empty() {
+        std::thread::sleep(Duration::from_secs(2));
+        sys.refresh_processes(ProcessesToUpdate::Some(&pids), true);
+        for pid in &pids {
+            if let Some(p) = sys.process(*pid) {
+                p.kill();
+            }
+        }
+    }
+    json!({ "closed": pids.len() })
+}

@@ -1,0 +1,28 @@
+[package]
+name = "ani-cli-plus"
+version = "6.0.0"
+edition = "2021"
+description = "Anime, movies and series from the command line, with mpv, Raycast and tracking"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/alt-plus-f4/ani-cli-plus"
+readme = "README.md"
+
+[[bin]]
+name = "ani"
+path = "src/main.rs"
+
+[dependencies]
+ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+getrandom = "0.2"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

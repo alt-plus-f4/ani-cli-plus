@@ -95,6 +95,10 @@ impl Req {
         let l = self.limit;
         Self::finish(self.r.set("Content-Type", "application/json").send_string(&body.to_string()), l)
     }
+    pub fn send_body(self, body: &str) -> Result<Resp, String> {
+        let l = self.limit;
+        Self::finish(self.r.send_string(body), l)
+    }
     pub fn send_form(self, pairs: &[(&str, &str)]) -> Result<Resp, String> {
         let l = self.limit;
         Self::finish(self.r.send_form(pairs), l)

@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/alt-plus-f4/ani-cli-plus/main/insta
 ```
 
 Downloads the release for your system into `~/.local/share/ani-cli-plus`, links `~/.local/bin/ani` to it and installs
-mpv when it is missing (Homebrew on macOS; on Linux install `mpv` with your package manager). Run it again to update.
+mpv and fzf when they are missing (Homebrew on macOS; on Linux install `mpv` with your package manager). Run it again to update.
 
 - With the Raycast extension (macOS, needs Node.js): `curl -fsSL …/install.sh | sh -s -- --raycast`
 - From a clone: `./install.sh --link` builds with cargo and links `ani` to the clone (for working on it)
@@ -34,7 +34,11 @@ folders above it, or wherever `ANI_CLI_PLUS_HOME` points).
 
 ## Use
 
-The command line is plain commands: results and episodes are numbered, you type a number (or pass `-S` / `-e`).
+Results, continue watching and episodes open in **fzf** (Catppuccin Mocha) with a preview: AniList / MAL scores and
+synopsis for anime, IMDb / Letterboxd ratings, cast and plot for movies and series. In the results **tab** / shift-tab
+cycles All → Anime → Movies → Series; in the episode list ✓ = watched, ▶ = up next, FILLER is tagged and tab selects
+several. Without fzf (or a terminal) you get numbered lists instead; `-S` / `-e` skip the questions,
+`--no-preview` hides the preview, `ANI_CLI_MENU=plain` turns fzf off.
 
 ```sh
 ani frieren                   # search anime, movies and series; pick a number, then an episode
@@ -79,8 +83,21 @@ Create a client at <https://anilist.co/settings/developer> (redirect `https://an
 `ANI_CLI_ANILIST_CLIENT_ID`, then `ani --anilist-login`.
 
 ### Letterboxd
-`export ANI_CLI_LETTERBOXD_USER=you` (or the Raycast preference). Your public profile is read, no password. When you
-finish a movie a notification opens its Letterboxd page, ready to log (Letterboxd has no public API for writing).
+`ANI_CLI_LETTERBOXD_USER=you` (or the Raycast preference): your diary and watchlist are read from your public
+profile, no password. Without an API key, finishing a movie sends a notification that opens its Letterboxd page.
+
+**With a Letterboxd API key** (the API is invite-only: <https://letterboxd.com/api-beta/>) finished movies are logged
+to your diary by themselves (a film already in your diary counts as a rewatch):
+1. Put the key and secret in `~/.config/ani-cli/config` (this file is read by `ani` itself, so it also works when
+   Raycast starts playback; a shell rc only reaches the terminal):
+   ```sh
+   ANI_CLI_LETTERBOXD_USER=you
+   ANI_CLI_LETTERBOXD_API_KEY=your-api-key
+   ANI_CLI_LETTERBOXD_API_SECRET=your-api-secret
+   ```
+2. `ani --letterboxd-login` once: asks for your password (not stored; only the refreshing token is kept in
+   `~/.local/state/ani-cli/letterboxd.json`, mode 600).
+3. `ani --doctor` shows "Letterboxd API signed in". `ani --letterboxd-log mv-tt1130884 [4.5]` logs one by hand.
 
 ## Raycast extension (`raycast/`)
 **Search** (anime, movies and series, with a kind filter), **Search Movies & Series** (IMDb + Letterboxd ratings,
@@ -155,7 +172,7 @@ Optional `~/.config/ani-cli/config` (`KEY=value` lines, read first; the environm
 `ANI_CLI_SKIP_INTRO`, `ANI_CLI_SKIP_TYPES`, `ANI_CLI_SKIP_FILLER`, `ANI_CLI_RESUME`, `ANI_CLI_COMPLETE_PCT`,
 `ANI_CLI_EARLY_PLAYER`, `ANI_CLI_MPV_UI`, `ANI_CLI_PAUSE_QUIT`, `ANI_CLI_DOWNLOAD_DIR`, `ANI_CLI_EXACT`,
 `ANI_CLI_CACHE_DIR`, `ANI_CLI_HIST_DIR`, `ANI_CLI_PLUS_HOME`, `ANI_CLI_MAL_*`, `ANI_CLI_ANILIST_*`,
-`ANI_CLI_LETTERBOXD_USER`, `ANI_CLI_NOTIFY_INTERVAL`, `ANI_CLI_MIRURO_URL`, `ANI_CLI_CINE_RESOLVERS`.
+`ANI_CLI_LETTERBOXD_USER`, `ANI_CLI_LETTERBOXD_API_KEY`, `ANI_CLI_LETTERBOXD_API_SECRET`, `ANI_CLI_MENU`, `ANI_CLI_PREVIEW`, `ANI_CLI_FZF_THEME`, `ANI_CLI_NOTIFY_INTERVAL`, `ANI_CLI_MIRURO_URL`, `ANI_CLI_CINE_RESOLVERS`.
 
 ## Files
 - `src/` the Rust code · `ani.lua` the mpv script (skipping, position reporting, the stream hand-off) ·
@@ -165,5 +182,6 @@ Optional `~/.config/ani-cli/config` (`KEY=value` lines, read first; the environm
 
 ## Known limits
 - Both anime providers and the movie hosts scrape public websites, so they can break when the sites change.
-- The terminal has no menus or previews any more (see [TODO.md](TODO.md) for the planned app).
+- Posters are not drawn in the terminal preview (text only); the planned app will have them (see [TODO.md](TODO.md)).
+- The Letterboxd API part could only be checked up to the sign-in (with a fake key the API answers "Signature invalid").
 - Windows builds are compiled and tested by CI; playback on Windows has not been tried on a real machine yet.

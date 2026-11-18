@@ -12,4 +12,4 @@
 
 ## Later
 - [ ] A real Windows run (playback, the watcher, notifications, Task Scheduler) on a Windows machine.
-- [ ] Optional interactive pickers in the terminal again (the shell version had fzf with posters and an episode grid).
+- [ ] Posters in the fzf preview (chafa) and the episode grid from the shell version.

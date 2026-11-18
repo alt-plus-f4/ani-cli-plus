@@ -1,6 +1,6 @@
 [package]
 name = "ani-cli-plus"
-version = "6.0.0"
+version = "6.1.0"
 edition = "2021"
 description = "Anime, movies and series from the command line, with mpv, Raycast and tracking"
 license = "GPL-3.0-or-later"
@@ -15,6 +15,8 @@ path = "src/main.rs"
 ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 getrandom = "0.2"
+hmac = "0.12"
+sha2 = "0.10"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 
 [target.'cfg(unix)'.dependencies]

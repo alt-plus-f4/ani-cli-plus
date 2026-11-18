@@ -491,8 +491,19 @@ fn after_play(st: &Value) {
             state::watched_add(&id, &ep);
             state::update_history(&id, &ep, &title);
             crate::trackers::track_progress(&s("mal_id"), &ep, &title);
-            // Letterboxd has no public api to log with: the notification opens the film's page, ready to log
-            if id.starts_with("mv-") && !cfg().letterboxd_user.is_empty() {
+            // with the Letterboxd API the movie is logged to your diary; without it the notification opens the film's
+            // page, ready to log
+            let logged = id.starts_with("mv-") && crate::lbapi::logged_in() && match crate::lbapi::log(&id, None) {
+                Ok(m) => {
+                    crate::notify::notify_user(&format!("Finished {title}"), &m, None);
+                    true
+                }
+                Err(e) => {
+                    crate::notify::notify_user(&format!("Finished {title}"), &format!("Letterboxd log failed: {e}"), None);
+                    false
+                }
+            };
+            if id.starts_with("mv-") && !logged && !cfg().letterboxd_user.is_empty() {
                 let url = crate::letterboxd::info(&id).map(|v| util::vstr(&v["url"])).filter(|u| !u.is_empty()).unwrap_or_else(|| format!("https://letterboxd.com/imdb/{}/", id.trim_start_matches("mv-")));
                 crate::notify::notify_user(&format!("Finished {title}"), "Log it on Letterboxd", Some(&url));
             }

@@ -94,8 +94,10 @@ if [ "$deps" = 1 ]; then
     else
         warn "mpv is missing: install it with your package manager (apt install mpv, dnf install mpv, pacman -S mpv, …)"
     fi
-    if [ "$os" = Darwin ] && ! have terminal-notifier && have brew; then
-        brew install terminal-notifier >/dev/null 2>&1 || true
+    if [ "$os" = Darwin ] && have brew; then
+        for d in fzf terminal-notifier; do have "$d" || brew install "$d" >/dev/null 2>&1 || true; done
+    elif ! have fzf; then
+        warn "fzf is missing (optional, for the pickers): install it with your package manager"
     fi
 fi
 

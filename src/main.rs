@@ -7,7 +7,9 @@ mod config;
 mod episodes;
 mod hianime;
 mod http;
+mod lbapi;
 mod letterboxd;
+mod menu;
 mod miruro;
 mod model;
 mod notify;
@@ -58,7 +60,7 @@ fn usage() -> ! {
         "ani-cli-plus {VERSION}: anime, movies and series from the command line
 
 Usage:
-  ani [options] <query>          search, pick a number, play
+  ani [options] <query>          search, pick (fzf, or a number), play
   ani -c                         continue watching
   ani --id ID [-e EP]            play a known id (what Raycast does)
 
@@ -82,6 +84,8 @@ Lists
   -M, --mal                      your MyAnimeList watching list
   --mal-list [status]            your whole MAL list by rating
   --letterboxd [diary|watchlist] your Letterboxd (ANI_CLI_LETTERBOXD_USER)
+  --letterboxd-login             sign in with your Letterboxd API key: finished movies are logged
+  --letterboxd-log ID [RATING]   log a movie (mv-tt…) on Letterboxd now
   -N, --nextep-countdown         when the next episode of <query> airs
 Accounts and setup
   --mal-login, --anilist-login   connect a tracker (ANI_CLI_MAL_TRACK=1 to sync)
@@ -130,9 +134,15 @@ fn parse() -> Args {
             }
             "--id" => { a.id = Some(need(i, x)); a.source = "direct".into(); i += 1; }
             "--title" => { a.title = Some(need(i, x)); i += 1; }
-            "--search-json" | "--episodes-json" | "--mal-json" | "--info-json" | "--cine-json" | "--letterboxd-resolve" | "--_after" => {
+            "--search-json" | "--episodes-json" | "--mal-json" | "--info-json" | "--cine-json" | "--letterboxd-resolve" | "--_after" | "--_preview" => {
                 let v = argv.get(i + 1).cloned().unwrap_or_default();
                 act(&mut a, x, vec![v]);
+                i += 1;
+            }
+            "--_filter" | "--letterboxd-log" => {
+                let v = vec![argv.get(i + 1).cloned().unwrap_or_default(), argv.get(i + 2).filter(|v| !v.starts_with('-')).cloned().unwrap_or_default()];
+                if !v[1].is_empty() { i += 1; }
+                act(&mut a, x, v);
                 i += 1;
             }
             "--mal-list-json" => {
@@ -150,7 +160,7 @@ fn parse() -> Args {
                 if v.is_some() { i += 1; }
                 act(&mut a, x, vec![v.unwrap_or_default()]);
             }
-            "--history-json" | "--kill-player" | "--doctor" | "--clear-cache" | "-n" | "--notify" | "--notify-install" | "--notify-uninstall" | "--mal-login" | "--anilist-login"
+            "--history-json" | "--kill-player" | "--doctor" | "--clear-cache" | "-n" | "--notify" | "--notify-install" | "--notify-uninstall" | "--mal-login" | "--anilist-login" | "--letterboxd-login"
             | "-D" | "--delete" | "-l" | "--logview" | "-V" | "--version" | "-h" | "--help" | "-U" | "--update" => act(&mut a, x, vec![]),
             "--fresh" => a.fresh = true,
             "-M" | "--mal" => { a.source = "mal".into(); a.mal_status = "watching".into(); a.mal_sort = "updated".into(); }
@@ -240,6 +250,16 @@ fn run_action(a: &Args, name: &str, v: &[String]) -> ! {
         }
         "--kill-player" => print_json(&player::kill_player()),
         "--_after" => player::watcher(std::path::Path::new(&arg())),
+        "--_preview" => menu::preview(&arg()),
+        "--_filter" => menu::filter_cmd(&v[0], &v[1]),
+        "--letterboxd-login" => lbapi::login(),
+        "--letterboxd-log" => match lbapi::log(&v[0], v.get(1).and_then(|r| r.parse().ok())) {
+            Ok(m) => {
+                info(&m);
+                std::process::exit(0)
+            }
+            Err(e) => die(&format!("Letterboxd: {e}")),
+        },
         "--doctor" => doctor(),
         "--clear-cache" => {
             let _ = std::fs::remove_dir_all(&cfg().cache);
@@ -300,6 +320,8 @@ fn doctor() -> ! {
     if var("ANI_CLI_MAL_TRACK").as_deref() == Some("1") { ok("MAL tracking on") } else { opt("ANI_CLI_MAL_TRACK is not 1") }
     if trackers::anilist_token().is_some() { ok("AniList token present") } else { opt("AniList not connected (--anilist-login)") }
     if c.letterboxd_user.is_empty() { opt("ANI_CLI_LETTERBOXD_USER not set") } else { ok(&format!("Letterboxd: {}", c.letterboxd_user)) }
+    if lbapi::logged_in() { ok("Letterboxd API signed in (finished movies are logged)") } else if lbapi::configured() { opt("Letterboxd API key set, not signed in (--letterboxd-login)") } else { opt("no Letterboxd API key (optional: ANI_CLI_LETTERBOXD_API_KEY / _SECRET)") }
+    if util::have("fzf") { ok("fzf (pickers with previews)") } else { opt("fzf missing: numbered prompts instead (brew install fzf)") }
     println!("\nPaths\n  history  {}\n  cache    {}\n  config   {}", c.histfile.display(), c.cache.display(), c.conf_file.display());
     std::process::exit(0)
 }
@@ -336,6 +358,9 @@ fn pick(rows: &[Row], what: &str, index: Option<usize>) -> Row {
     if rows.len() == 1 {
         return rows[0].clone();
     }
+    if menu::available() {
+        return menu::pick(rows, what, "").unwrap_or_else(|| std::process::exit(1));
+    }
     let w = rows.len().to_string().len();
     for (i, r) in rows.iter().enumerate() {
         let hint = if !r.hint.is_empty() {
@@ -361,6 +386,9 @@ fn pick(rows: &[Row], what: &str, index: Option<usize>) -> Row {
 /// the episodes to play: one, a range ("5-8", "5 8"), -1 = the last
 fn episodes_to_play(spec: &str, list: &[String]) -> Vec<String> {
     let s = spec.trim();
+    if s.contains(',') {
+        return s.split(',').filter(|e| list.iter().any(|x| x == e)).map(str::to_string).collect();
+    }
     let first = list.first().cloned().unwrap_or_default();
     let last = list.last().cloned().unwrap_or_default();
     // "5 8", "5-8", "5 -1", "5--1"
@@ -552,6 +580,8 @@ fn main() {
             let r = if !mal_title.is_empty() && a.index.is_none() {
                 let t = mal_title.to_lowercase();
                 rows.iter().find(|r| r.title.to_lowercase() == t).cloned().unwrap_or_else(|| pick(&rows, "Select", None))
+            } else if a.index.is_none() && rows.len() > 1 && menu::available() {
+                menu::pick_results(&rows, &media).unwrap_or_else(|| std::process::exit(1))
             } else {
                 pick(&rows, "Select", a.index)
             };
@@ -562,6 +592,9 @@ fn main() {
                 let nums = episodes::nums(&ctx.list);
                 ep = if nums.len() <= 1 {
                     nums.first().cloned()
+                } else if menu::available() {
+                    let sel = menu::pick_episodes(&ctx.id, &ctx.title, &nums).unwrap_or_else(|| std::process::exit(1));
+                    Some(sel.join(","))
                 } else {
                     let first = nums.first().cloned().unwrap_or_default();
                     let s = read_line(&format!("Episode [{}-{}] (enter = {first}): ", first, nums.last().cloned().unwrap_or_default()));

@@ -1,0 +1,10 @@
+.DS_Store
+# local notes and screenshots
+HANDOFF.md
+mpv-shot*.jpg
+# Raycast build output
+raycast/node_modules
+raycast/dist
+raycast/raycast-env.d.ts
+# Apple system font (ships with macOS, not redistributable)
+mpv-ui/fonts/SFNSRounded.ttf

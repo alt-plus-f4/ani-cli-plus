@@ -1,0 +1,172 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "ani",
+  "title": "Ani",
+  "description": "Search and watch anime, movies and series with ani-cli-plus: posters, ratings, episodes, continue watching.",
+  "icon": "extension-icon.png",
+  "author": "valentin",
+  "platforms": [
+    "macOS"
+  ],
+  "categories": [
+    "Media"
+  ],
+  "license": "MIT",
+  "commands": [
+    {
+      "name": "search",
+      "title": "Search",
+      "subtitle": "Ani",
+      "description": "Search anime, movies and series in one list; the dropdown filters by kind.",
+      "mode": "view",
+      "arguments": [
+        {
+          "name": "query",
+          "type": "text",
+          "placeholder": "Search anime, movies & series",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "movies",
+      "title": "Search Movies & Series",
+      "subtitle": "Ani",
+      "description": "Search movies and TV series with posters, IMDb and Letterboxd ratings, then play a movie or pick an episode.",
+      "mode": "view",
+      "arguments": [
+        {
+          "name": "query",
+          "type": "text",
+          "placeholder": "Search movies & series",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "continue",
+      "title": "Continue Watching",
+      "subtitle": "Ani",
+      "description": "Play the next episode (or resume the movie) of what you are watching.",
+      "mode": "view"
+    },
+    {
+      "name": "mal-list",
+      "title": "My MAL List",
+      "subtitle": "Ani",
+      "description": "Everything on your MyAnimeList (watching, completed, rated…), sorted by your rating.",
+      "mode": "view"
+    },
+    {
+      "name": "letterboxd",
+      "title": "My Letterboxd",
+      "subtitle": "Ani",
+      "description": "Your Letterboxd diary (with your ratings) and watchlist; play any film from it.",
+      "mode": "view"
+    },
+    {
+      "name": "kill-player",
+      "title": "Close Stuck Player",
+      "subtitle": "Ani",
+      "description": "Force-close an ani player that went black or won't quit.",
+      "mode": "no-view"
+    }
+  ],
+  "preferences": [
+    {
+      "name": "aniPath",
+      "type": "textfield",
+      "required": false,
+      "title": "ani executable",
+      "description": "Path to the ani-cli-plus script.",
+      "default": "~/.local/bin/ani"
+    },
+    {
+      "name": "audio",
+      "type": "dropdown",
+      "required": false,
+      "title": "Default audio",
+      "description": "Subbed or dubbed playback.",
+      "default": "sub",
+      "data": [
+        {
+          "title": "Sub",
+          "value": "sub"
+        },
+        {
+          "title": "Dub",
+          "value": "dub"
+        }
+      ]
+    },
+    {
+      "name": "player",
+      "type": "dropdown",
+      "required": false,
+      "title": "Player",
+      "description": "Which player opens episodes. IINA has no auto-skip or exact resume; mpv does.",
+      "default": "default",
+      "data": [
+        {
+          "title": "Default (ani decides)",
+          "value": "default"
+        },
+        {
+          "title": "mpv",
+          "value": "mpv"
+        },
+        {
+          "title": "IINA",
+          "value": "iina"
+        },
+        {
+          "title": "VLC",
+          "value": "vlc"
+        }
+      ]
+    },
+    {
+      "name": "provider",
+      "type": "dropdown",
+      "required": false,
+      "title": "Provider",
+      "description": "Where anime comes from. Shows already in your history keep working either way.",
+      "default": "default",
+      "data": [
+        {
+          "title": "Default (miruro)",
+          "value": "default"
+        },
+        {
+          "title": "Miruro",
+          "value": "miruro"
+        },
+        {
+          "title": "HiAnime",
+          "value": "hianime"
+        }
+      ]
+    },
+    {
+      "name": "letterboxdUser",
+      "type": "textfield",
+      "required": false,
+      "title": "Letterboxd username",
+      "description": "Your public Letterboxd username: shows your ratings, diary and watchlist (no password needed).",
+      "placeholder": "username"
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^2.10.1",
+    "@raycast/utils": "^2.3.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "typescript": "^5.6.0"
+  },
+  "scripts": {
+    "build": "ray build -e dist",
+    "dev": "ray develop"
+  }
+}

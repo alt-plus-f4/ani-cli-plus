@@ -4,7 +4,7 @@
 
 use crate::config::{cfg, die, info, status, var, LOAD_FILE};
 use crate::episodes::{self, Mode};
-use crate::model::{is_cine, select_quality, Ep, Stream, SubCand};
+use crate::model::{is_cine, select_quality, Alt, Ep, Stream, SubCand};
 use crate::state;
 use crate::util::{self, fnum, which, write_atomic};
 use serde_json::{json, Value};
@@ -162,26 +162,31 @@ fn anime_stream(c: &Ctx, ep: &str, mode: &str) -> Option<Stream> {
 
 /// finds the stream (retries once; anime falls back to the other audio track when the chosen one has none)
 fn get_stream(c: &mut Ctx, ep: &str) -> (Stream, String) {
+    try_stream(c, ep).unwrap_or_else(|e| die(&e))
+}
+
+/// get_stream without dying, so a bulk download can move on to the next episode
+fn try_stream(c: &mut Ctx, ep: &str) -> Result<(Stream, String), String> {
     status("finding a stream");
     let s = if is_cine(&c.id) {
-        crate::cine::stream(&c.id, ep).or_else(|| crate::cine::stream(&c.id, ep)).unwrap_or_else(|| {
-            die(&format!("No stream found for {} (the stream hosts did not answer, try again later)", media_label(&c.id, &c.title, ep)))
-        })
+        // no second full round: every resolver and stream was already tried, a repeat only doubles the wait
+        crate::cine::stream(&c.id, ep)
+            .map_err(|why| format!("No stream found for {} ({why})", media_label(&c.id, &c.title, ep)))?
     } else {
         match anime_stream(c, ep, &c.mode.clone()).or_else(|| anime_stream(c, ep, &c.mode.clone())) {
             Some(s) => s,
             None => {
                 let other = if c.mode == "dub" { "sub" } else { "dub" };
                 crate::config::warn(&format!("No {} sources for episode {ep}, trying {other}", c.mode));
-                let s = anime_stream(c, ep, other).unwrap_or_else(|| die(&format!("No sources found for {}!", c.mode)));
+                let s = anime_stream(c, ep, other).ok_or_else(|| format!("No sources found for episode {ep}!"))?;
                 c.mode = other.to_string();
                 s
             }
         }
     };
     info(&format!("{} links fetched{}", s.note, if is_cine(&c.id) { String::new() } else { format!(" ({})", c.mode) }));
-    let link = select_quality(&s.links, &c.quality).unwrap_or_else(|| die("Episode is released, but no valid sources!"));
-    (s, link)
+    let link = select_quality(&s.links, &c.quality).ok_or("Episode is released, but no valid sources!")?;
+    Ok((s, link))
 }
 
 /// downloads the first subtitle candidate (in order) that answers with a real subtitle file, at most 6 at once.
@@ -199,7 +204,7 @@ fn fetch_subs(load: &Path, cands: &[SubCand], referer: &str) {
                         return None;
                     }
                     let mut p = load.as_os_str().to_owned();
-                    p.push(format!(".vtt.{}", i + 1));
+                    p.push(format!(".{}.{}", i + 1, sub_ext(&r.body)));
                     std::fs::write(&p, &r.body).ok()?;
                     Some(PathBuf::from(p).to_string_lossy().to_string())
                 })
@@ -209,6 +214,11 @@ fn fetch_subs(load: &Path, cands: &[SubCand], referer: &str) {
     });
     let chosen = got.into_iter().flatten().next().unwrap_or_default();
     write_atomic(&with_ext(load, ".sub"), &chosen);
+}
+
+/// the file extension a subtitle body calls for: players pick the parser by it (wing.st and others serve SRT)
+fn sub_ext(body: &str) -> &'static str {
+    if body.trim_start_matches('\u{feff}').trim_start().starts_with("WEBVTT") { "vtt" } else { "srt" }
 }
 
 fn with_ext(p: &Path, ext: &str) -> PathBuf {
@@ -294,7 +304,11 @@ pub fn play_episode(c: &mut Ctx, ep: &str, wait: bool) {
     let start_s = start.map(|x| x.to_string()).unwrap_or_default();
 
     if let Some(lf) = &load {
-        let body = format!("link={link}\nreferrer={}\nhdr={}\naudio={}\nstart={start_s}\nua={}\nopts={}\n", s.referer, s.hdr, s.audio, s.ua, s.opts);
+        let mut body = format!("link={link}\nreferrer={}\nhdr={}\naudio={}\nstart={start_s}\nua={}\nopts={}\nnote={}\n", s.referer, s.hdr, s.audio, s.ua, s.opts, s.note);
+        // the player falls back to these, in order, when the stream fails to open or stalls
+        for a in &s.alts {
+            body.push_str(&a.line());
+        }
         write_atomic(lf, &body);
         *LOAD_FILE.lock().unwrap() = None;
     }
@@ -319,11 +333,7 @@ pub fn play_episode(c: &mut Ctx, ep: &str, wait: bool) {
         status("starting the player");
         match c.player.as_str() {
             "debug" => {
-                println!("All links:\n{}\nSelected link:\n{link}\nAudio:\n{}\nSubtitles:\n{}\nMAL id: {}\nSkip: {skip}\nResume: {start_s}", s.links.iter().map(|l| format!("{} >{}", l.0, l.1)).collect::<Vec<_>>().join("\n"), s.audio, s.sub, s.mal_id);
-                return;
-            }
-            "download" => {
-                download(&link, &title, &s);
+                println!("All links:\n{}\nSelected link:\n{link}\nAudio:\n{}\nSubtitles:\n{}\nMAL id: {}\nSkip: {skip}\nResume: {start_s}\nSource: {}\nFallbacks:\n{}", s.links.iter().map(|l| format!("{} >{}", l.0, l.1)).collect::<Vec<_>>().join("\n"), s.audio, s.sub, s.mal_id, s.note, s.alts.iter().map(|a| format!("{} >{}", a.note, a.link)).collect::<Vec<_>>().join("\n"));
                 return;
             }
             _ => {}
@@ -476,7 +486,9 @@ fn after_play(st: &Value) {
         }
         let _ = std::fs::remove_file(lf);
         for i in 1..=6 {
-            let _ = std::fs::remove_file(with_ext(lf, &format!(".vtt.{i}")));
+            for ext in ["vtt", "srt"] {
+                let _ = std::fs::remove_file(with_ext(lf, &format!(".{i}.{ext}")));
+            }
         }
     }
     let Some(r) = util::read(&report) else { return };
@@ -543,40 +555,279 @@ fn play_neighbour(st: &Value, act: &str) {
     }
 }
 
-fn download(link: &str, title: &str, s: &Stream) {
-    let dir = var("ANI_CLI_DOWNLOAD_DIR").unwrap_or_else(|| ".".into());
-    let name: String = title.chars().map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
-    let base = Path::new(&dir).join(&name);
-    if !s.sub.is_empty() {
-        if let Some(t) = crate::http::get(&s.sub).referer(&s.referer).timeout(10.0).text() {
-            let _ = std::fs::write(with_ext(&base, ".vtt"), t);
+// ---------------------------------------------------------------- downloads
+
+/// where downloads go: ANI_CLI_DOWNLOAD_DIR, else ~/Downloads/ani
+pub fn download_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    match var("ANI_CLI_DOWNLOAD_DIR").filter(|d| !d.trim().is_empty()) {
+        Some(d) if d == "~" || d.starts_with("~/") => PathBuf::from(format!("{home}{}", &d[1..])),
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(home).join("Downloads").join("ani"),
+    }
+}
+
+/// a title made safe as a file name on every OS
+fn file_safe(s: &str) -> String {
+    let t = s.replace(": ", " - ");
+    let t: String = t.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect();
+    let t = t.trim().trim_end_matches('.').trim().to_string();
+    if t.is_empty() { "untitled".into() } else { t }
+}
+
+/// the file (without extension) an episode is saved as: "Movie (2014)", "<Show>/Show - S01E02 - Name",
+/// "<Show>/Show - Episode 05"
+fn download_base(c: &Ctx, ep: &str) -> PathBuf {
+    let dir = download_dir();
+    if c.id.starts_with("mv-") {
+        return dir.join(file_safe(&media_title(c, ep)));
+    }
+    let show = dir.join(file_safe(&c.title));
+    if c.id.starts_with("tv-") {
+        let se = episodes::se_of(&c.id, ep).map(|(s, e)| format!("S{s:0>2}E{e:0>2}")).unwrap_or_else(|| format!("E{ep}"));
+        let name = episodes::meta(&c.id).into_iter().find(|m| m.0 == ep).map(|m| m.2).unwrap_or_default();
+        // the meta title can carry the show and the SxEy label already: keep just the episode's own name
+        let name = name.rsplit(" · ").next().unwrap_or("").trim().to_string();
+        let name = if name.is_empty() || name.starts_with('S') && name[1..].starts_with(|ch: char| ch.is_ascii_digit()) && name.contains('E') && !name.contains(' ') {
+            String::new()
+        } else {
+            format!(" - {name}")
+        };
+        return show.join(file_safe(&format!("{} - {se}{name}", c.title)));
+    }
+    let width = c.nums().iter().map(|n| n.split('.').next().unwrap_or("").len()).max().unwrap_or(2).max(2);
+    show.join(file_safe(&format!("{} - Episode {ep:0>width$}", c.title)))
+}
+
+/// the first subtitle that answers with a real file, saved next to the video so players pick it up by itself
+fn download_subs(base: &Path, s: &Stream) {
+    for c in sub_list(s).iter().filter(|c| !c.url.is_empty()).take(6) {
+        let r = crate::http::get(&c.url).header("Origin", &c.origin).referer(if c.referer.is_empty() { &s.referer } else { &c.referer }).timeout(10.0).send();
+        if let Ok(r) = r {
+            if r.ok() && r.body.contains("-->") {
+                let _ = std::fs::write(with_ext(base, &format!(".{}", sub_ext(&r.body))), &r.body);
+                return;
+            }
         }
     }
+}
+
+/// downloads one episode or movie, trying the stream's fallback sources in turn. Already downloaded = done
+pub fn download_episode(c: &mut Ctx, ep: &str) -> Result<PathBuf, String> {
+    let base = download_base(c, ep);
     let out = with_ext(&base, ".mp4");
-    if s.audio.is_empty() && which("yt-dlp").is_some() {
+    let label = media_label(&c.id, &c.title, ep);
+    if out.is_file() {
+        info(&format!("Already downloaded: {}", out.display()));
+        return Ok(out);
+    }
+    if let Some(p) = base.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("Could not create {}: {e}", p.display()))?;
+    }
+    let mut why = String::new();
+    // two rounds: when every source of the first lookup fails, their hosts are noted dead (30 minutes) and the
+    // stream is looked up again, which then picks other servers
+    for round in 0..2 {
+        let (s, link) = try_stream(c, ep)?;
+        if round == 0 {
+            download_subs(&base, &s);
+        }
+        let first = Alt { link, referer: s.referer.clone(), hdr: s.hdr.clone(), ua: s.ua.clone(), opts: s.opts.clone(), note: s.note.clone() };
+        let srcs: Vec<Alt> = std::iter::once(first).chain(s.alts.iter().cloned()).collect();
+        for (i, a) in srcs.iter().enumerate() {
+            if i > 0 {
+                crate::config::warn(&format!("{} failed ({why}), trying {}", srcs[i - 1].note, a.note));
+            }
+            status(&format!("downloading {label}"));
+            // a separate audio track belongs to the first source only
+            match fetch_media(a, if i == 0 { &s.audio } else { "" }, &out) {
+                Ok(()) => {
+                    info(&format!("Saved {}", out.display()));
+                    return Ok(out);
+                }
+                Err(e) => why = e,
+            }
+        }
+        if round == 0 {
+            crate::config::warn(&format!("Every source failed ({why}), looking for others"));
+            for a in &srcs {
+                crate::miruro::dead_note(&crate::miruro::host_of(&a.link));
+            }
+        }
+    }
+    Err(format!("Could not download {label}: {why}"))
+}
+
+/// yt-dlp (parallel fragments, retries) with ffmpeg as the fallback. Written to a .part file, renamed when complete
+fn fetch_media(a: &Alt, audio: &str, out: &Path) -> Result<(), String> {
+    let part = out.with_extension("part.mp4");
+    clear_partial(&part);
+    let english = a.opts.contains("alang=eng");
+    let mut why = String::from("neither yt-dlp nor ffmpeg is installed");
+    if audio.is_empty() && which("yt-dlp").is_some() {
         let mut c = Command::new("yt-dlp");
-        c.args(["--referer", &s.referer]);
-        if !s.hdr.is_empty() {
-            c.args(["--add-header", &s.hdr]);
+        c.args(["--referer", &a.referer]);
+        if !a.hdr.is_empty() {
+            c.args(["--add-header", &a.hdr]);
         }
-        let ok = c.args([link, "--no-skip-unavailable-fragments", "--fragment-retries", "infinite", "-N", "16", "-o"]).arg(&out).status().map(|x| x.success()).unwrap_or(false);
-        if ok {
-            return;
+        if !a.ua.is_empty() {
+            c.args(["--user-agent", &a.ua]);
+        }
+        // a stream with several audio languages (vix): the English one, as the player would pick
+        let fmt = if english { "bv*+ba[language^=en]/bv*+ba/b" } else { "bv*+ba/b" };
+        c.args(["-f", fmt, "--merge-output-format", "mp4", "--no-playlist", "--no-part", "--force-overwrites"]);
+        c.args(["-N", "8", "--retries", "5", "--fragment-retries", "5", "--socket-timeout", "15", "--newline", "--no-warnings"]);
+        c.args(["--progress-template", "download:ANI %(progress._percent_str)s|%(progress._eta_str)s", "-o"]).arg(&part).arg(&a.link);
+        match run_with_progress(c, |l| l.strip_prefix("ANI ").map(|x| {
+            let (pct, eta) = x.split_once('|').unwrap_or((x, ""));
+            format!("{} · {} left", pct.trim(), eta.trim())
+        })) {
+            Ok(()) if good_file(&part) && playable(&part) => return finish(&part, out),
+            // some hosts hide their segments behind fake image headers: yt-dlp joins them as they are, ffmpeg strips them
+            Ok(()) => why = "yt-dlp saved an unplayable file".into(),
+            Err(e) => why = format!("yt-dlp: {e}"),
         }
     }
-    if which("ffmpeg").is_none() {
-        die("Neither yt-dlp nor ffmpeg found");
+    if which("ffmpeg").is_some() {
+        let mut c = Command::new("ffmpeg");
+        c.args(["-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y"]);
+        let input = |c: &mut Command, url: &str| {
+            c.args(["-extension_picky", "0", "-referer", &a.referer]);
+            if !a.hdr.is_empty() {
+                c.args(["-headers", &format!("{}\r\n", a.hdr)]);
+            }
+            if !a.ua.is_empty() {
+                c.args(["-user_agent", &a.ua]);
+            }
+            c.args(["-i", url]);
+        };
+        // every input before the first -map, or ffmpeg reads the maps as options of the next input
+        input(&mut c, &a.link);
+        if !audio.is_empty() {
+            input(&mut c, audio);
+        }
+        c.args(["-map", "0:v:0"]);
+        if !audio.is_empty() {
+            c.args(["-map", "1:a:0"]);
+        } else if english {
+            c.args(["-map", "0:a:m:language:eng?"]);
+        } else {
+            c.args(["-map", "0:a:0?"]);
+        }
+        c.args(["-c", "copy", "-movflags", "+faststart", "-f", "mp4"]).arg(&part);
+        match run_with_progress(c, |l| l.strip_prefix("out_time=").map(|t| format!("{} done", t.split('.').next().unwrap_or(t)))) {
+            Ok(()) if good_file(&part) => return finish(&part, out),
+            Ok(()) => why = "ffmpeg saved an empty file".into(),
+            Err(e) => why = format!("ffmpeg: {e}"),
+        }
     }
-    let mut c = Command::new("ffmpeg");
-    c.args(["-extension_picky", "0", "-referer", &s.referer]);
-    if !s.hdr.is_empty() {
-        c.args(["-headers", &s.hdr]);
+    clear_partial(&part);
+    Err(why)
+}
+
+/// removes a failed attempt: the .part file and yt-dlp's fragments and per-format files next to it
+fn clear_partial(part: &Path) {
+    let (Some(dir), Some(name)) = (part.parent(), part.file_name().map(|n| n.to_string_lossy().to_string())) else { return };
+    let stem = name.trim_end_matches(".mp4");
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(stem) {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
-    c.args(["-loglevel", "error", "-stats", "-i", link]);
-    if !s.audio.is_empty() {
-        c.args(["-extension_picky", "0", "-referer", &s.referer, "-i", &s.audio]);
+}
+
+/// a real MP4 with a length (ffprobe, when it is installed)
+fn playable(p: &Path) -> bool {
+    let Some(fp) = which("ffprobe") else { return true };
+    let o = Command::new(fp).args(["-v", "error", "-show_entries", "format=format_name,duration", "-of", "default=nw=1"]).arg(p).output();
+    let t = o.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let dur = util::between(&t, "duration=", "\n").trim().parse::<f64>().unwrap_or(0.0);
+    t.contains("mp4") && dur > 1.0
+}
+
+fn good_file(p: &Path) -> bool {
+    std::fs::metadata(p).map(|m| m.len() > 256 * 1024).unwrap_or(false)
+}
+
+fn finish(part: &Path, out: &Path) -> Result<(), String> {
+    std::fs::rename(part, out).map_err(|e| format!("could not rename the file: {e}"))
+}
+
+/// runs a downloader, turning the lines `progress` recognises into a progress line on the terminal and (every few
+/// seconds) a status line for Raycast. A download that shows no progress for ANI_CLI_DOWNLOAD_STALL seconds (90) is
+/// stopped, so a server that stops answering doesn't hold up the rest
+fn run_with_progress(mut c: Command, progress: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    use std::io::{BufRead, IsTerminal};
+    use std::sync::mpsc;
+    let stall = Duration::from_secs(var("ANI_CLI_DOWNLOAD_STALL").and_then(|v| v.parse().ok()).unwrap_or(90));
+    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let (tx, rx) = mpsc::channel::<String>();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(l).is_err() {
+                    break;
+                }
+            }
+        });
     }
-    let _ = c.args(["-c", "copy"]).arg(&out).status();
+    let tty = std::io::stderr().is_terminal();
+    let mut told = std::time::Instant::now() - Duration::from_secs(10);
+    let (mut seen, mut moved) = (String::new(), std::time::Instant::now());
+    let stalled = loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(l) => {
+                if let Some(p) = progress(l.trim()).filter(|p| *p != seen) {
+                    moved = std::time::Instant::now();
+                    if tty {
+                        eprint!("\x1b[2K\r{p}");
+                    }
+                    if told.elapsed() > Duration::from_secs(3) {
+                        status(&format!("progress {p}"));
+                        told = std::time::Instant::now();
+                    }
+                    seen = p;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break false,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if moved.elapsed() > stall {
+            let _ = child.kill();
+            break true;
+        }
+    };
+    if tty {
+        eprint!("\x1b[2K\r");
+    }
+    let st = child.wait().map_err(|e| e.to_string())?;
+    if stalled {
+        return Err(format!("no progress for {}s", stall.as_secs()));
+    }
+    if st.success() { Ok(()) } else { Err(format!("exited with {}", st.code().unwrap_or(-1))) }
+}
+
+/// the summary after `ani -d`: printed, sent to the frontend and, for a bulk download or one started from Raycast, a
+/// notification that opens the folder
+pub fn download_done(c: &Ctx, saved: &[PathBuf], failed: &[String]) {
+    let total = saved.len() + failed.len();
+    let folder = saved.first().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_else(download_dir);
+    let what = if total == 1 {
+        saved.first().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| c.title.clone())
+    } else {
+        format!("{}: {} of {total} episodes", c.title, saved.len())
+    };
+    let missing = if failed.is_empty() { String::new() } else { format!(" · failed: {}", failed.join(", ")) };
+    if saved.is_empty() {
+        status(&format!("error: nothing was downloaded{missing}"));
+    } else {
+        info(&format!("Downloaded {what} to {}{missing}", folder.display()));
+        status(&format!("downloaded {what}{missing}"));
+    }
+    if total > 1 || var("ANI_CLI_STATUS_FILE").is_some() {
+        let title = if saved.is_empty() { "Download failed" } else { "Download finished" };
+        crate::notify::notify_user(title, &format!("{what}{missing}"), Some(&format!("file://{}", folder.display())));
+    }
 }
 
 /// force-closes ani's players (a frozen, black window that won't quit): only mpv started with this install's UI or

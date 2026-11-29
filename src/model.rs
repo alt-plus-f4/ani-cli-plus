@@ -72,6 +72,27 @@ pub struct Stream {
     pub opts: String,
     pub note: String,
     pub mal_id: String,
+    /// other sources, best first: the player moves on to the next one when a stream fails to open or stalls
+    pub alts: Vec<Alt>,
+}
+
+/// a fallback stream for the player
+#[derive(Clone, Debug, Default)]
+pub struct Alt {
+    pub link: String,
+    pub referer: String,
+    pub hdr: String,
+    pub ua: String,
+    pub opts: String,
+    pub note: String,
+}
+
+impl Alt {
+    /// one `alt=` line of the load file: tab separated, mpv's ani.lua splits it again
+    pub fn line(&self) -> String {
+        let f = [&self.link, &self.referer, &self.hdr, &self.ua, &self.opts, &self.note].map(|x| x.replace(['\t', '\n'], " "));
+        format!("alt={}\n", f.join("\t"))
+    }
 }
 
 pub fn prov_of(id: &str) -> &'static str {

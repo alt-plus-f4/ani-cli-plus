@@ -172,6 +172,7 @@ interface Preferences {
   player?: "default" | "mpv" | "iina" | "vlc";
   provider?: "default" | "miruro" | "hianime";
   letterboxdUser?: string;
+  downloadDir?: string;
 }
 
 export const preferences = () => getPreferenceValues<Preferences>();
@@ -250,6 +251,47 @@ export function play(
   const statusFile = join(tmpdir(), `ani-status-${process.pid}-${Date.now()}`);
   spawn(bin(), args, {
     env: aniEnv({ ANI_CLI_STATUS_FILE: statusFile }),
+    detached: true,
+    stdio: "ignore",
+  }).unref();
+  return statusFile;
+}
+
+/** Where downloads go (the "Download folder" preference), ~ expanded. */
+export function downloadDir(): string {
+  const d = preferences().downloadDir?.trim() || "~/Downloads/ani";
+  return d.startsWith("~") ? d.replace("~", homedir()) : d;
+}
+
+/**
+ * Starts a download detached, so it carries on after Raycast closes; ani sends a notification when it is done.
+ * episodes: "5", "5 -1" (from 5 to the last), "1,2,3" or "all".
+ */
+export function download(
+  id: string,
+  title: string,
+  episodes: string,
+  opts: PlayOptions = {},
+): string {
+  const audio = opts.audio ?? preferences().audio ?? "sub";
+  const args = [
+    ...providerArgs(),
+    "--id",
+    id,
+    "--title",
+    title,
+    audio === "dub" ? "--dub" : "--sub",
+    "-e",
+    episodes,
+    "-d",
+  ];
+  if (opts.quality && opts.quality !== "best") args.push("-q", opts.quality);
+  const statusFile = join(tmpdir(), `ani-dl-${process.pid}-${Date.now()}`);
+  spawn(bin(), args, {
+    env: aniEnv({
+      ANI_CLI_STATUS_FILE: statusFile,
+      ANI_CLI_DOWNLOAD_DIR: downloadDir(),
+    }),
     detached: true,
     stdio: "ignore",
   }).unref();

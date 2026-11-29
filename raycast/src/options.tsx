@@ -7,11 +7,15 @@ import {
   Toast,
   closeMainWindow,
   showHUD,
+  showInFinder,
   showToast,
 } from "@raycast/api";
+import { mkdirSync } from "node:fs";
 import { useLocalStorage } from "@raycast/utils";
 import {
   PlayOptions,
+  download,
+  downloadDir,
   isCine,
   mocha,
   play,
@@ -189,5 +193,158 @@ export function PlayAsActions({
         </ActionPanel.Submenu>
       ))}
     </>
+  );
+}
+
+/**
+ * Starts a download and follows it until the stream is found. The download itself runs on in the background (Raycast
+ * can close) and ani sends a notification when it is done; failures before that stay on screen.
+ */
+export async function startDownload(
+  id: string,
+  title: string,
+  episodes: string,
+  opts: PlayOptions,
+  label: string,
+) {
+  const statusFile = download(id, title, episodes, opts);
+  const toast = await showToast({
+    style: Toast.Style.Animated,
+    title: "Preparing download…",
+    message: label,
+  });
+  const started = Date.now();
+  let seen = "";
+  let changed = started;
+  while (Date.now() - started < 90_000) {
+    await new Promise((r) => setTimeout(r, 250));
+    const last = readStatus(statusFile).pop();
+    if (!last) continue;
+    if (last !== seen) {
+      seen = last;
+      changed = Date.now();
+    }
+    if (last.startsWith("error:")) {
+      if (Date.now() - changed < 5000) continue;
+      toast.style = Toast.Style.Failure;
+      toast.title = "Download failed";
+      toast.message = last.replace(/^error:\s*/, "");
+      return;
+    }
+    if (last.startsWith("downloaded")) {
+      toast.style = Toast.Style.Success;
+      toast.title = "Downloaded";
+      toast.message = last.replace(/^downloaded\s*/, "");
+      return;
+    }
+    if (last.startsWith("downloading") || last.startsWith("progress")) {
+      toast.style = Toast.Style.Success;
+      toast.title = "Downloading in the background";
+      toast.message = `${label} · you'll get a notification when it's done`;
+      toast.primaryAction = {
+        title: "Show in Finder",
+        onAction: () => openDownloads(),
+      };
+      return;
+    }
+    toast.title = STEPS[last] ?? last;
+  }
+  toast.style = Toast.Style.Failure;
+  toast.title = "No stream after 90 seconds";
+  toast.message = "Try another quality or sub/dub.";
+}
+
+export async function openDownloads() {
+  const dir = downloadDir();
+  mkdirSync(dir, { recursive: true });
+  await showInFinder(dir);
+}
+
+/**
+ * The download actions for one title. episode = the selected episode (or "1" for a movie); season = the episodes of
+ * its season, for series. Anime and series also get "from here to the end" and "all episodes".
+ */
+export function DownloadActions({
+  id,
+  title,
+  episode,
+  episodeLabel,
+  season,
+  opts,
+  movie,
+}: {
+  id: string;
+  title: string;
+  episode?: string;
+  episodeLabel?: string;
+  season?: { name: string; episodes: string[] };
+  opts: PlayOptions;
+  movie?: boolean;
+}) {
+  const dl = (eps: string, label: string) =>
+    startDownload(id, title, eps, opts, label);
+  if (movie)
+    return (
+      <ActionPanel.Section title="Download">
+        <Action
+          title="Download Movie"
+          icon={{ source: Icon.Download, tintColor: mocha.teal }}
+          shortcut={{ modifiers: ["cmd", "opt"], key: "d" }}
+          onAction={() => dl("1", title)}
+        />
+        <Action
+          title="Show Downloads in Finder"
+          icon={Icon.Finder}
+          onAction={openDownloads}
+        />
+      </ActionPanel.Section>
+    );
+  return (
+    <ActionPanel.Section title="Download">
+      {episode ? (
+        <Action
+          title={`Download ${episodeLabel ?? `Episode ${episode}`}`}
+          icon={{ source: Icon.Download, tintColor: mocha.teal }}
+          shortcut={{ modifiers: ["cmd", "opt"], key: "d" }}
+          onAction={() =>
+            dl(episode, `${title} · ${episodeLabel ?? `episode ${episode}`}`)
+          }
+        />
+      ) : null}
+      <ActionPanel.Submenu
+        title="Download Several…"
+        icon={{ source: Icon.Layers, tintColor: mocha.teal }}
+        shortcut={{ modifiers: ["cmd", "opt", "shift"], key: "d" }}
+      >
+        {episode ? (
+          <Action
+            title={`From ${episodeLabel ?? `Episode ${episode}`} to the Last`}
+            onAction={() =>
+              dl(
+                `${episode} -1`,
+                `${title} · from ${episodeLabel ?? `episode ${episode}`}`,
+              )
+            }
+          />
+        ) : null}
+        {season && season.episodes.length > 1 ? (
+          <Action
+            title={`All of ${season.name}`}
+            onAction={() =>
+              dl(season.episodes.join(","), `${title} · ${season.name}`)
+            }
+          />
+        ) : null}
+        <Action
+          title="All Episodes"
+          onAction={() => dl("all", `${title} · all episodes`)}
+        />
+      </ActionPanel.Submenu>
+      <Action
+        title="Show Downloads in Finder"
+        icon={Icon.Finder}
+        onAction={openDownloads}
+      />
+    </ActionPanel.Section>
   );
 }

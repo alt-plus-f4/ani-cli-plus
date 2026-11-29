@@ -15,6 +15,9 @@ local C = {
     surface = "313244", mauve = "cba6f7", red = "f38ba8", yellow = "f9e2af", green = "a6e3a1", peach = "fab387",
 }
 local SUB_COLORS = { "cdd6f4", "f9e2af", "a6e3a1", "89dceb", "cba6f7", "f5c2e7", "fab387" } -- Catppuccin Mocha
+-- the bars above and below (or beside) the video when its shape differs from the window's: mpv's background-color.
+-- black, then Mocha crust, mantle, base (the default in mpv.conf), surface0, surface1
+local BAR_COLORS = { "000000", "11111b", "181825", "1e1e2e", "313244", "45475a" }
 local FONT = "Nunito" -- Nunito Regular / SemiBold / Bold in fonts/ (SIL OFL, see mpv-ui/Nunito-OFL.txt; nothing but fonts may live in fonts/); mpv.conf points libass there
 
 local function hx(c) return string.format("&H%s%s%s&", c:sub(5, 6), c:sub(3, 4), c:sub(1, 2)) end
@@ -63,26 +66,42 @@ end
 
 -- ---------------------------------------------------------------- persisted subtitle settings
 local state_file = (os.getenv("HOME") or "") .. "/.local/state/ani-cli/mpv-subs.conf"
+-- outline = sub-outline-size, shadow = sub-shadow-offset, bg = background box opacity in % (0 = off).
+-- mpv has one colour for both the shadow and the box (sub-shadow-color is an alias of sub-back-color), so it follows
+-- whichever is in use: a dark translucent shadow, or the Mocha mantle box at the chosen opacity
+local sub_bg = 0
 local function save_subs()
     local f = io.open(state_file, "w")
     if not f then return end
-    f:write(string.format("scale=%.2f\npos=%d\nbox=%d\ncolor=%s\n", mp.get_property_number("sub-scale") or 1,
-        mp.get_property_number("sub-pos") or 100, mp.get_property("sub-border-style") == "background-box" and 1 or 0,
-        (mp.get_property("sub-color") or "#cdd6f4"):sub(-6):lower()))
+    f:write(string.format("scale=%.2f\npos=%d\nbg=%d\ncolor=%s\noutline=%.2f\nshadow=%.1f\nbars=%s\n", mp.get_property_number("sub-scale") or 1,
+        mp.get_property_number("sub-pos") or 100, sub_bg, (mp.get_property("sub-color") or "#cdd6f4"):sub(-6):lower(),
+        mp.get_property_number("sub-outline-size") or 1.65, mp.get_property_number("sub-shadow-offset") or 0,
+        (mp.get_property("background-color") or "#1e1e2e"):sub(-6):lower()))
     f:close()
 end
-local function set_box(on)
-    mp.set_property("sub-border-style", on and "background-box" or "outline-and-shadow")
-    mp.set_property("sub-back-color", on and "#B3181825" or "#00000000")
+local function set_bg(pct)
+    sub_bg = math.max(0, math.min(100, pct))
+    if sub_bg > 0 then
+        mp.set_property("sub-border-style", "background-box")
+        mp.set_property("sub-back-color", string.format("#%02X181825", math.floor(sub_bg * 2.55 + 0.5)))
+    else
+        mp.set_property("sub-border-style", "outline-and-shadow")
+        mp.set_property("sub-back-color", "#99000000")
+    end
 end
+set_bg(0)
 do
     local f = io.open(state_file, "r")
     if f then
         for k, v in f:read("*a"):gmatch("(%w+)=([%w%.%-]+)") do
             if k == "scale" then mp.set_property_number("sub-scale", tonumber(v))
             elseif k == "pos" then mp.set_property_number("sub-pos", tonumber(v))
-            elseif k == "box" then set_box(tonumber(v) == 1)
-            elseif k == "color" and #v == 6 then mp.set_property("sub-color", "#" .. v) end
+            elseif k == "box" then set_bg(tonumber(v) == 1 and 70 or 0) -- older files: background on/off
+            elseif k == "bg" then set_bg(tonumber(v) or 0)
+            elseif k == "outline" then mp.set_property_number("sub-outline-size", tonumber(v))
+            elseif k == "shadow" then mp.set_property_number("sub-shadow-offset", tonumber(v))
+            elseif k == "color" and #v == 6 then mp.set_property("sub-color", "#" .. v)
+            elseif k == "bars" and #v == 6 then mp.set_property("background-color", "#" .. v) end
         end
         f:close()
     end
@@ -372,9 +391,9 @@ local function draw_popover()
     if pop_kind == "keys" then return draw_keys() end
     if pop_kind == "skip" then return draw_skipmenu() end
     local tracks = sub_tracks()
-    local shown = math.min(#tracks, 5)
-    local row, pw = 36 * u, 372 * u
-    local ph = (52 + 14) * u + (shown + 1) * row + 5 * row + 22 * u
+    local shown = math.min(#tracks, 4)
+    local row, pw = 33 * u, 372 * u
+    local ph = (52 + 14) * u + (shown + 1) * row + 8 * row + 22 * u
     local x = g.pop.right - pw
     local y = g.pop.bottom - ph
     add_hit("pop", "rect", x, y, pw, ph)
@@ -399,8 +418,8 @@ local function draw_popover()
         { C.text, 228 })
     cy = cy + 12 * u
 
-    local function stepper(name, value, minus, plus)
-        label(name, x + 24 * u, cy + row / 2, 15 * u, C.sub, 0, 4, false)
+    local function stepper(name, value, minus, plus, dim)
+        label(name, x + 24 * u, cy + row / 2, 15 * u, dim and C.overlay or C.sub, 0, 4, false)
         local bx = x + pw - 24 * u - 118 * u
         for i, id in ipairs({ minus, plus }) do
             local bcx = i == 1 and bx or bx + 118 * u
@@ -410,7 +429,7 @@ local function draw_popover()
             shape(rrect(bcx - 5 * u, cy + row / 2 - 1 * u, 10 * u, 2 * u, 1 * u), { C.text, 0 })
             if i == 2 then shape(rrect(bcx - 1 * u, cy + row / 2 - 5 * u, 2 * u, 10 * u, 1 * u), { C.text, 0 }) end
         end
-        label(value, bx + 59 * u, cy + row / 2, 15 * u, C.text, 0, 5, true)
+        label(value, bx + 59 * u, cy + row / 2, 15 * u, dim and C.overlay or C.text, 0, 5, true)
         cy = cy + row
     end
     stepper("Size", string.format("%d%%", math.floor((mp.get_property_number("sub-scale") or 1) * 100 + 0.5)), "size-", "size+")
@@ -428,12 +447,25 @@ local function draw_popover()
     end
     cy = cy + row
 
-    label("Background", x + 24 * u, cy + row / 2, 15 * u, C.sub, 0, 4, false)
-    local on = mp.get_property("sub-border-style") == "background-box"
-    local sx, sy, sw, sh = x + pw - 24 * u - 48 * u, cy + row / 2 - 13 * u, 48 * u, 26 * u
-    shape(rrect(sx, sy, sw, sh, sh / 2), { on and C.mauve or C.overlay, on and 0 or 70 })
-    shape(circle(on and sx + sw - sh / 2 or sx + sh / 2, sy + sh / 2, sh / 2 - 3 * u), { "ffffff", 0 })
-    add_hit("box", "rect", sx - 40 * u, cy, sw + 40 * u, row)
+    -- with a background box mpv draws no shadow (greyed out then); the outline size becomes the box's padding
+    local boxed = sub_bg > 0
+    local ol = mp.get_property_number("sub-outline-size") or 1.65
+    stepper("Outline", ol < 0.05 and "Off" or string.format("%.1f", ol), "outline-", "outline+")
+    local sh = mp.get_property_number("sub-shadow-offset") or 0
+    stepper("Shadow", sh < 0.05 and "Off" or string.format("%.1f", sh), "shadow-", "shadow+", boxed)
+    stepper("Background", sub_bg == 0 and "Off" or string.format("%d%%", sub_bg), "bg-", "bg+")
+
+    -- the video's bars: dark swatches, so each gets a faint ring to stand out from the glass
+    label("Video bars", x + 24 * u, cy + row / 2, 15 * u, C.sub, 0, 4, false)
+    local bars = (mp.get_property("background-color") or ""):sub(-6):lower()
+    for i, hexc in ipairs(BAR_COLORS) do
+        local sx = x + pw - 24 * u - 9 * u - (#BAR_COLORS - i) * 27 * u
+        local on = bars == hexc
+        add_hit("bars:" .. hexc, "circle", sx, cy + row / 2, 13 * u)
+        if on then shape(circle(sx, cy + row / 2, 13 * u), nil, { "ffffff", 0 }, 1.8 * u) end
+        shape(circle(sx, cy + row / 2, (on and 9 or 10) * u), { hexc, 0 }, { "ffffff", 190 }, 1 * u)
+    end
+    cy = cy + row
 end
 
 -- ---------------------------------------------------------------- frame
@@ -834,7 +866,13 @@ local function on_click(ev)
     elseif id == "pos-" then step("sub-pos", -3, 0, 150, 0)
     elseif id == "pos+" then step("sub-pos", 3, 0, 150, 0)
     elseif id and id:find("^color:") then mp.set_property("sub-color", "#" .. id:sub(7)); save_subs()
-    elseif id == "box" then set_box(mp.get_property("sub-border-style") ~= "background-box"); save_subs()
+    elseif id and id:find("^bars:") then mp.set_property("background-color", "#" .. id:sub(6)); save_subs()
+    elseif id == "outline-" then step("sub-outline-size", -0.5, 0, 6, 2)
+    elseif id == "outline+" then step("sub-outline-size", 0.5, 0, 6, 2)
+    elseif id == "shadow-" then step("sub-shadow-offset", -0.5, 0, 6, 1)
+    elseif id == "shadow+" then step("sub-shadow-offset", 0.5, 0, 6, 1)
+    elseif id == "bg-" then set_bg(sub_bg - 25); save_subs()
+    elseif id == "bg+" then set_bg(sub_bg + 25); save_subs()
     elseif id and id:find("^track:") then
         local t = id:sub(7)
         mp.set_property("sid", t == "off" and "no" or t)

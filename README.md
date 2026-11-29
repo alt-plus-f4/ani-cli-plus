@@ -48,7 +48,8 @@ ani -c                        # continue watching (resumes where you stopped)
 ani -m dune                   # movies & series only (--anime, --movies, --series)
 ani --id tv-tt0903747 -e 9    # a known id
 ani --dub · -q 720 · -p iina  # audio, quality, player
-ani -d -e 2 cyberpunk         # download (yt-dlp or ffmpeg)
+ani -d -e 2 cyberpunk         # download one episode (or a movie) to ~/Downloads/ani
+ani -d -e all frieren         # download every episode (also 3-8, 5 -1, 1,4,7)
 ani -M                        # your MyAnimeList watching list
 ani --letterboxd watchlist    # your Letterboxd watchlist / diary
 ani --kill-player             # force-close a stuck player
@@ -103,7 +104,10 @@ to your diary by themselves (a film already in your diary counts as a rewatch):
 **Search** (anime, movies and series, with a kind filter), **Search Movies & Series** (IMDb + Letterboxd ratings,
 seasons), **Continue Watching**, **My MAL List**, **My Letterboxd** and **Close Stuck Player**. Playback starts
 `ani --id …` detached, so mpv keeps running after Raycast closes, with the same history, resume, skip and tracking as
-the terminal. Preferences: path to `ani` (default `~/.local/bin/ani`), player, provider, sub/dub, Letterboxd username.
+the terminal. **Downloads**: ⌘⌥D downloads the movie or the selected episode, ⌘⌥⇧D opens *Download Several…* (from
+here to the last, the whole season, all episodes). They run on in the background after Raycast closes and a
+notification opens the folder when done. Preferences: path to `ani` (default `~/.local/bin/ani`), player, provider,
+sub/dub, Letterboxd username, download folder.
 It talks to the binary through the JSON commands below, unchanged from the shell version.
 
 Install: `install.sh --raycast`, or `cd raycast && npm install && npm run dev`, wait for the build, then Ctrl-C.
@@ -113,15 +117,41 @@ Install: `install.sh --raycast`, or `cd raycast && npm install && npm run dev`, 
   API key). Ids look like `mv-tt1160419` (movie) and `tv-tt0903747` (series). Series episodes are numbered straight
   through the seasons, so next / previous, auto-next, continue, resume and `--notify` work as for anime.
 - Streams: several resolvers are asked at once, every stream they return is probed in parallel and the first that
-  answers (in preference order) plays: **cno**, **vidrift**, **Solis**, **bingr**, then **111477** (raw remux files,
-  last resort). `ANI_CLI_CINE_RESOLVERS="vidrift cno"` changes the order. Hosts that failed lately are tried last.
-- Which hosts to use was taken from [Dhairya3391/kari](https://github.com/Dhairya3391/kari).
+  answers (in preference order) plays: **cno**, **vix** ([vixsrc](https://vixsrc.to), 720p, English audio picked),
+  **Solis**, then **111477** (raw remux files, last resort). `ANI_CLI_CINE_RESOLVERS="vix cno"` changes the order;
+  `vidrift` and `bingr` still exist but are off by default (both sit behind Cloudflare's bot check now). Hosts that
+  failed lately are tried last; a source that just doesn't have a title doesn't count as failed.
+- Each stream is probed as soon as its resolver answers, so a slow or hung resolver doesn't hold up the rest; a
+  working stream waits at most 2 s for a better-ranked one still being probed.
+- **Subtitles**: besides the resolvers' own, English subtitles come from [subs2.wing.st](https://subs2.wing.st)
+  (OpenSubtitles and ShowBox, by TMDB id), asked alongside the stream search. `ANI_CLI_WING_SUBS=0` turns it off.
+- The probe follows the stream down to real video bytes (master playlist → variant → first segment), so a dead video
+  server is skipped before the player opens.
+- **Fallback in the player**: the other working sources go to mpv too. When a stream errors out, breaks off mid-film
+  or shows no picture within 20 s (`ANI_CLI_SOURCE_TIMEOUT`), the next source takes over at the same position.
+- When nothing plays, the error says why per source, e.g. `cno: doesn't have it · solis: over its daily quota`.
+- Which hosts to use was taken from [Dhairya3391/kari](https://github.com/Dhairya3391/kari); vixsrc's flow from
+  [Inside4ndroid/TMDB-Embed-API](https://github.com/Inside4ndroid/TMDB-Embed-API).
 
 ## Providers
 `--provider miruro|hianime` (or `ANI_CLI_PROVIDER`, or the Raycast preference) picks where anime comes from; **miruro**
 is the default. Every id remembers its provider (`miruro-<anilist id>` or the old HiAnime slug), so history keeps
 working whichever is active; old entries move to the active provider when the show has the very same title there.
 Miruro's servers are all probed at once and the best that answers plays. `ANI_CLI_MIRURO_URL` overrides the address.
+
+## Downloads
+`-d` saves instead of playing, at the chosen quality and sub/dub: movies as `~/Downloads/ani/Movie (Year).mp4`, episodes
+in a folder per show (`Show - Episode 05.mp4`, `Show - S01E02 - Name.mp4`), with the subtitles beside them as `.srt`
+or `.vtt` (players load them by themselves). `ANI_CLI_DOWNLOAD_DIR` (or the Raycast preference) changes the folder.
+- yt-dlp downloads 8 fragments at once with retries; ffmpeg is the fallback (and handles a separate audio track).
+  yt-dlp's file is checked with ffprobe: hosts that dress their segments up as images give a broken join there, and
+  ffmpeg redoes those. A download with no progress for 90 s (`ANI_CLI_DOWNLOAD_STALL`) moves on to the next source.
+  Movies with several audio languages keep the English one.
+- A source that fails moves on to the next one, like the player does; when all fail their servers are set aside and the
+  stream is looked up again.
+- Bulk (`-e all`, a range or a list): one episode after another; one that can't be found is skipped and listed at the
+  end. Episodes already downloaded are skipped, so running it again picks up what's missing.
+- A notification says when it's done (bulk, or started from Raycast); the progress shows in the terminal.
 
 ## Players
 `-p mpv|iina|vlc|syncplay|any-command` (or `ANI_CLI_PLAYER`). mpv is the default because only it supports skipping,
@@ -154,8 +184,11 @@ window.
   command **Close Stuck Player**.
 - **Auto-hide**: the dock and the cursor hide 2.4 s after the mouse stops, also when it rests on the dock or a screen
   edge; on a button they stay 6 s, while paused 5 s.
-- **Subtitle settings**: `CC` (or the `c` key) opens a popover with track list, size, delay, position, caption colour (7 Catppuccin colours)
-  and a background-box switch. Size, position, colour and background persist in `~/.local/state/ani-cli/mpv-subs.conf`.
+- **Subtitle settings**: `CC` (or the `c` key) opens a popover with track list, size, delay, position, caption colour (7 Catppuccin colours),
+  **outline** thickness, **shadow** distance and a **background** box (off, 25–100 % opacity). With the box on the outline
+  becomes its padding and the shadow is off (mpv uses one colour for both). The last row, **Video bars**, picks the colour
+  of the bars above and below the picture (black or a Mocha shade). Everything but the delay persists in
+  `~/.local/state/ani-cli/mpv-subs.conf`.
 - `mpv-ui/mpv.conf` uses mpv's `high-quality` profile and opens at native video size.
 - Loaded with `--config-dir`, so `~/.config/mpv` is untouched; skip/resume/tracking keep working. `ANI_CLI_MPV_UI=0` turns it off.
 

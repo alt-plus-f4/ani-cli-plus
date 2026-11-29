@@ -317,6 +317,12 @@ pub fn race<T: Clone + Send + 'static>(cands: &[T], host: impl Fn(&T) -> String,
         let mut cur = 0;
         let mut since = Instant::now();
         while cur < idx.len() {
+            // the preferred one is slow and a later one already works: take that after a short grace
+            if got[cur].is_none() && since.elapsed() > Duration::from_secs(2) {
+                if let Some(j) = (cur + 1..idx.len()).find(|&j| matches!(got[j], Some(Some(_)))) {
+                    return Some((idx[j], got[j].clone().flatten().unwrap_or_default()));
+                }
+            }
             if let Some(r) = got[cur].clone() {
                 match r {
                     Some(body) => return Some((idx[cur], body)),
@@ -336,7 +342,7 @@ pub fn race<T: Clone + Send + 'static>(cands: &[T], host: impl Fn(&T) -> String,
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if since.elapsed() > Duration::from_secs(12) {
+                    if since.elapsed() > Duration::from_secs(6) {
                         cur += 1;
                         since = Instant::now();
                     }

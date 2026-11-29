@@ -15,6 +15,7 @@ import { EpisodeData, MalInfo, aniJson, compact, isCine, mocha } from "./lib";
 import {
   PlayAsActions,
   PlayQualityActions,
+  DownloadActions,
   PlaybackDropdown,
   startPlayback,
   usePlayback,
@@ -203,6 +204,21 @@ export function EpisodeList({ id, title }: { id: string; title: string }) {
           <PlayAsActions id={id} title={title} episode={ep} />
         )}
       </ActionPanel.Section>
+      <DownloadActions
+        id={id}
+        title={title}
+        episode={ep}
+        episodeLabel={epName(ep)}
+        season={
+          cine && se?.[ep]
+            ? {
+                name: `Season ${se[ep].s}`,
+                episodes: episodes.filter((x) => se[x]?.s === se[ep].s),
+              }
+            : undefined
+        }
+        opts={{ audio: pb.audio, quality: pb.quality }}
+      />
       <ActionPanel.Section title="View">
         <Action
           title={view === "list" ? "Show as Grid" : "Show as List"}

@@ -17,7 +17,7 @@ import {
   mocha,
   stars,
 } from "./lib";
-import { PlayQualityActions, startPlayback } from "./options";
+import { DownloadActions, PlayQualityActions, startPlayback } from "./options";
 import { SearchView } from "./search";
 
 export function CineItem({
@@ -179,6 +179,12 @@ export function CineItem({
               />
             </>
           )}
+          <DownloadActions
+            id={r.id}
+            title={r.title}
+            movie={movie}
+            opts={{ quality }}
+          />
           <ActionPanel.Section>
             {movie ? (
               <Action.OpenInBrowser

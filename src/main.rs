@@ -70,11 +70,12 @@ Searching
   -S, --select-nth N             take result N without asking
   --provider miruro|hianime      where anime comes from (ANI_CLI_PROVIDER)
 Playing
-  -e, --episode EP               an episode, a range (5-8) or -1 for the last
+  -e, --episode EP               an episode, a range (5-8), all, or -1 for the last
   --dub / --sub                  audio track (anime)
   -q, --quality best|worst|1080|720|…
   -p, --player mpv|iina|vlc|syncplay|CMD   (ANI_CLI_PLAYER) · -v, --vlc · -s, --syncplay
-  -d, --download                 download instead (yt-dlp or ffmpeg)
+  -d, --download                 download instead, to ~/Downloads/ani (ANI_CLI_DOWNLOAD_DIR);
+                                 with a range or -e all, every episode (yt-dlp or ffmpeg)
   --no-skip / --skip             AniSkip openings and endings in mpv (default on)
   --skip-filler [on|off]         pass over filler episodes
   --no-resume                    start from the beginning
@@ -383,9 +384,12 @@ fn pick(rows: &[Row], what: &str, index: Option<usize>) -> Row {
     }
 }
 
-/// the episodes to play: one, a range ("5-8", "5 8"), -1 = the last
+/// the episodes to play: one, a range ("5-8", "5 8"), a list ("1,4,7"), "all", -1 = the last
 fn episodes_to_play(spec: &str, list: &[String]) -> Vec<String> {
     let s = spec.trim();
+    if s == "all" {
+        return list.to_vec();
+    }
     if s.contains(',') {
         return s.split(',').filter(|e| list.iter().any(|x| x == e)).map(str::to_string).collect();
     }
@@ -607,6 +611,24 @@ fn main() {
     let spec = ep.filter(|e| !e.is_empty()).unwrap_or_else(|| die("Invalid episode selection"));
     let eps = episodes_to_play(&spec, &episodes::nums(&ctx.list));
     let n = eps.len();
+    if ctx.player == "download" {
+        // one by one; an episode without a stream doesn't stop the rest
+        let (mut saved, mut failed) = (Vec::new(), Vec::new());
+        for (i, e) in eps.iter().enumerate() {
+            if n > 1 {
+                info(&format!("Downloading episode {e} ({}/{n})...", i + 1));
+            }
+            match player::download_episode(&mut ctx, e) {
+                Ok(p) => saved.push(p),
+                Err(m) => {
+                    config::warn(&m);
+                    failed.push(e.clone());
+                }
+            }
+        }
+        player::download_done(&ctx, &saved, &failed);
+        std::process::exit(if saved.is_empty() { 1 } else { 0 });
+    }
     for (i, e) in eps.iter().enumerate() {
         if n > 1 {
             info(&format!("Playing episode {e}{}...", episodes::filler_note(&ctx.id, e)));

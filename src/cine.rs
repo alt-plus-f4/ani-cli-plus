@@ -4,7 +4,7 @@
 
 use crate::config::{cfg, die, CINE_AGENT};
 use crate::http;
-use crate::model::{Ep, Row, Stream, SubCand};
+use crate::model::{Alt, Ep, Row, Stream, SubCand};
 use crate::util::{self, alt, fresh, hash_of, vstr, write_atomic};
 use serde_json::{json, Value};
 
@@ -166,7 +166,29 @@ struct Cand {
     opts: String,
 }
 
-type Found = (Vec<Cand>, Vec<(String, String)>);
+/// (streams, subtitles (lang, url), why there are no streams)
+type Found = (Vec<Cand>, Vec<(String, String)>, String);
+
+/// a short reason for a reply that carries no stream
+fn why(r: &Result<http::Resp, String>) -> String {
+    match r {
+        Err(e) => if e.is_empty() { "no answer".into() } else { e.clone() },
+        Ok(r) => {
+            let b = r.body.to_lowercase();
+            if b.contains("attention required") || b.contains("cf-chl") || b.contains("just a moment") {
+                "blocked by Cloudflare's bot check".into()
+            } else if b.contains("error code: 1027") {
+                "over its daily quota".into()
+            } else if r.status == 404 || b.contains("not on this server") || b.contains("not found") {
+                "doesn't have it".into()
+            } else if !r.ok() {
+                format!("HTTP {}", r.status)
+            } else {
+                "doesn't have it".into()
+            }
+        }
+    }
+}
 
 fn cand(name: &str, q: &str, url: &str, referer: &str) -> Cand {
     Cand { name: name.into(), quality: q.into(), url: url.into(), referer: referer.into(), ua: String::new(), opts: String::new() }
@@ -201,11 +223,12 @@ fn subs_of(arr: &Value, lang: &str) -> Vec<(String, String)> {
 
 /// Solis: one hosted api that asks several stream hosts
 fn res_solis(j: &Job) -> Found {
-    let mut r = http::get(&format!("{}/api/resolve", cfg().solis_api)).ua(CINE_AGENT).header("Accept", "application/json").timeout(30.0).query("id", &j.tmdb).query("type", if j.tv { "tv" } else { "movie" });
+    let mut r = http::get(&format!("{}/api/resolve", cfg().solis_api)).ua(CINE_AGENT).header("Accept", "application/json").timeout(10.0).query("id", &j.tmdb).query("type", if j.tv { "tv" } else { "movie" });
     if j.tv {
         r = r.query("season", &j.s).query("episode", &j.e);
     }
-    let v = r.json();
+    let resp = r.send();
+    let v = resp.as_ref().map(|r| r.json()).unwrap_or(Value::Null);
     let mut c = Vec::new();
     for s in v["sources"].as_array().into_iter().flatten().filter(|s| vstr(&s["url"]).starts_with("http")) {
         // "1080p (backend)" or "4K"
@@ -217,7 +240,7 @@ fn res_solis(j: &Job) -> Found {
         let valid = q.eq_ignore_ascii_case("4k") || (q.ends_with('p') && q[..q.len() - 1].chars().all(|c| c.is_ascii_digit()) && q.len() > 1);
         let (q, b) = if valid { (q, b) } else { ("1080p".to_string(), String::new()) };
         let be = vstr(alt(&[&s["backend"], &s["source"], &Value::String(b)]));
-        let opts = if vstr(alt(&[&s["type"], &json!("hls")])) == "hls" { "demuxer-lavf-o=extension_picky=0".to_string() } else { String::new() };
+        let opts = if vstr(alt(&[&s["type"], &json!("hls")])) == "hls" { PICKY.to_string() } else { String::new() };
         c.push(Cand {
             name: format!("solis/{}", if be.is_empty() { "?".into() } else { be }),
             quality: q.to_lowercase().replace("4k", "2160p"),
@@ -234,30 +257,36 @@ fn res_solis(j: &Job) -> Found {
     subs.sort_by_key(|x| vstr(&x["url"]));
     subs.dedup_by_key(|x| vstr(&x["url"]));
     let subs = subs.iter().filter(|x| !vstr(&x["url"]).is_empty()).map(|x| (vstr(alt(&[&x["language"], &json!("und")])), vstr(&x["url"]).replace(' ', "%20"))).collect();
-    (c, subs)
+    let w = if c.is_empty() { why(&resp) } else { String::new() };
+    (c, subs, w)
 }
 
-/// cno.to: the api answers with the HLS master itself
+/// cno.to: the api answers with the HLS master itself (the probe tells whether it has the title)
 fn res_cno(j: &Job) -> Found {
     let p = j.path();
     let c = vec![cand("cno", "1080p", &format!("https://cno.to/api/s/21/{p}?v=3"), "https://cno.to/")];
     let v = http::get(&format!("https://cno.to/api/subs/list/{p}")).ua(CINE_AGENT).referer("https://cno.to/").timeout(10.0).json();
     let subs = v["files"].as_array().into_iter().flatten().filter(|f| !vstr(&f["id"]).is_empty()).map(|f| (vstr(alt(&[&f["lang"], &json!("und")])), format!("https://cno.to/api/subs/file/{p}/{}.vtt", vstr(&f["id"])))).collect();
-    (c, subs)
+    (c, subs, String::new())
 }
 
 /// vidrift: the embed page carries the stream urls and subtitles in a json blob
 fn res_vidrift(j: &Job) -> Found {
-    let Some(page) = http::get(&format!("https://embed.vidrift.net/embed/{}", j.path())).ua(CINE_AGENT).referer("https://vidrift.net/").timeout(12.0).text() else { return Default::default() };
+    let resp = http::get(&format!("https://embed.vidrift.net/embed/{}", j.path())).ua(CINE_AGENT).referer("https://vidrift.net/").timeout(12.0).send();
+    let page = match &resp {
+        Ok(r) if r.ok() => r.body.clone(),
+        _ => return (Vec::new(), Vec::new(), why(&resp)),
+    };
     let blob = util::after(&page, "var embedMeta = ");
     let blob = blob.split('<').next().unwrap_or("");
-    let Some(Ok(v)) = serde_json::Deserializer::from_str(blob).into_iter::<Value>().next() else { return Default::default() };
-    let c = [("bigbang", "bigbangUrl"), ("vexon", "vexonUrl"), ("evion", "evionUrl")]
+    let Some(Ok(v)) = serde_json::Deserializer::from_str(blob).into_iter::<Value>().next() else { return (Vec::new(), Vec::new(), "doesn't have it".into()) };
+    let c: Vec<Cand> = [("bigbang", "bigbangUrl"), ("vexon", "vexonUrl"), ("evion", "evionUrl")]
         .iter()
         .filter(|(_, k)| vstr(&v[*k]).starts_with("http"))
         .map(|(n, k)| cand(&format!("vidrift/{n}"), "1080p", &vstr(&v[*k]), "https://embed.vidrift.net/"))
         .collect();
-    (c, subs_of(&v["bigbangSubtitles"], "lang"))
+    let w = if c.is_empty() { "doesn't have it".to_string() } else { String::new() };
+    (c, subs_of(&v["bigbangSubtitles"], "lang"), w)
 }
 
 /// bingr: three servers at once; only the original-language tracks (the others are dubs)
@@ -269,15 +298,15 @@ fn res_bingr(j: &Job) -> Found {
         q["episode"] = json!(j.e);
     }
     let body = json!({ "t": if j.tv { "tv" } else { "movie" }, "id": j.tmdb, "query": q });
-    let res: Vec<(String, Value)> = std::thread::scope(|s| {
+    let res: Vec<(String, Result<http::Resp, String>)> = std::thread::scope(|s| {
         let h: Vec<_> = ["s40", "s70", "s62"]
             .iter()
             .map(|srv| {
                 let mut b = body.clone();
                 b["srv"] = json!(srv);
                 s.spawn(move || {
-                    let v = http::request("POST", "https://api.bingr.st/api/stream").ua(CINE_AGENT).header("Origin", "https://bingr.st").referer("https://bingr.st/").timeout(15.0).send_json(&b).map(|r| r.json()).unwrap_or(Value::Null);
-                    (srv.to_string(), v)
+                    let r = http::request("POST", "https://api.bingr.st/api/stream").ua(CINE_AGENT).header("Origin", "https://bingr.st").referer("https://bingr.st/").timeout(15.0).send_json(&b);
+                    (srv.to_string(), r)
                 })
             })
             .collect();
@@ -285,26 +314,27 @@ fn res_bingr(j: &Job) -> Found {
     });
     let mut c = Vec::new();
     let mut subs = Vec::new();
-    for (srv, v) in &res {
+    for (srv, r) in &res {
+        let v = r.as_ref().map(|r| r.json()).unwrap_or(Value::Null);
         for s in v["sources"].as_array().into_iter().flatten() {
             let label = vstr(alt(&[&s["label"], &json!("Original")]));
             if vstr(&s["url"]).starts_with("http") && label.to_lowercase().starts_with("original") {
                 c.push(cand(&format!("bingr/{srv}"), &vstr(alt(&[&s["quality"], &json!("1080p")])).to_lowercase(), &vstr(&s["url"]), "https://bingr.st/"));
             }
         }
-    }
-    for (_, v) in &res {
         subs.extend(subs_of(&v["subtitles"], "lang"));
     }
-    (c, subs)
+    let w = if c.is_empty() { res.first().map(|(_, r)| why(r)).unwrap_or_default() } else { String::new() };
+    (c, subs, w)
 }
 
 /// 111477: raw mkv/mp4 remux files, very large, no subtitles: the last resort
 fn res_a11(j: &Job) -> Found {
     let cfgs = util::b64_url(b"https://a.111477.xyz/::sort=file-desc::limit=5");
     let p = if j.tv { format!("series/{}:{}:{}", j.id.trim_start_matches("tv-"), j.s, j.e) } else { format!("movie/tmdb:{}", j.tmdb) };
-    let v = http::get(&format!("https://st.111477.xyz/config/{cfgs}/stream/{p}.json")).ua(CINE_AGENT).timeout(12.0).json();
-    let c = v["streams"]
+    let resp = http::get(&format!("https://st.111477.xyz/config/{cfgs}/stream/{p}.json")).ua(CINE_AGENT).timeout(12.0).send();
+    let v = resp.as_ref().map(|r| r.json()).unwrap_or(Value::Null);
+    let c: Vec<Cand> = v["streams"]
         .as_array()
         .into_iter()
         .flatten()
@@ -315,58 +345,334 @@ fn res_a11(j: &Job) -> Found {
             cand("a11", &format!("{q}p"), &vstr(&s["url"]), "")
         })
         .collect();
-    (c, Vec::new())
+    let w = if c.is_empty() { why(&resp) } else { String::new() };
+    (c, Vec::new(), w)
+}
+
+/// vixsrc: the api names an embed page, which carries the playlist url and its token. HLS 720p with an Italian and an
+/// English audio track (lang=en makes English the default) and its subtitles inside the master. Never add h=1 (1080p):
+/// it answers 403 unless the page says canPlayFHD
+fn res_vix(j: &Job) -> Found {
+    let get = |u: &str| http::get(u).ua(CINE_AGENT).referer("https://vixsrc.to/").header("Origin", "https://vixsrc.to").timeout(10.0).send();
+    let resp = get(&format!("https://vixsrc.to/api/{}", j.path()));
+    let src = match &resp {
+        Ok(r) if r.ok() => vstr(&r.json()["src"]),
+        _ => return (Vec::new(), Vec::new(), why(&resp)),
+    };
+    if !src.starts_with('/') {
+        return (Vec::new(), Vec::new(), "doesn't have it".into());
+    }
+    let page = match get(&format!("https://vixsrc.to{src}")) {
+        Ok(r) if r.ok() => r.body,
+        r => return (Vec::new(), Vec::new(), why(&r)),
+    };
+    // window.masterPlaylist = { params: { 'token': '…', 'expires': '…', … }, url: 'https://vixsrc.to/playlist/<id>' }
+    let mp = util::after(&page, "masterPlaylist");
+    let quoted = |key: &str| util::between(util::after(mp, key), "'", "'").to_string();
+    let (token, expires, url) = (quoted("'token'"), quoted("'expires'"), quoted("url:"));
+    if token.is_empty() || !url.starts_with("http") {
+        return (Vec::new(), Vec::new(), "page changed, no playlist".into());
+    }
+    let mut c = cand("vix", "720p", &format!("{url}?token={token}&expires={expires}&lang=en"), "https://vixsrc.to/");
+    c.opts = "alang=eng,en".into();
+    (vec![c], Vec::new(), String::new())
+}
+
+/// subs2.wing.st, the subtitle index behind cinejoy: OpenSubtitles and ShowBox subtitles by TMDB id, no key. English
+/// SRT/VTT only (the MicroDVD ".sub" files have no timestamps the player can read), OpenSubtitles first: those come
+/// re-encoded to UTF-8
+fn wing_subs(j: &Job) -> Vec<String> {
+    let mut r = http::get("https://subs2.wing.st/subtitles").ua(CINE_AGENT).timeout(6.0).query("type", if j.tv { "tv" } else { "movie" }).query("tmdb", &j.tmdb);
+    if j.tv {
+        r = r.query("season", &j.s).query("episode", &j.e);
+    }
+    let v = r.json();
+    let mut l: Vec<(bool, String)> = v["subtitles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|x| vstr(&x["language"]).starts_with("en") && matches!(vstr(&x["type"]).as_str(), "srt" | "vtt") && vstr(&x["url"]).starts_with("http"))
+        .map(|x| (vstr(&x["source"]) != "opensubs", vstr(&x["url"])))
+        .collect();
+    l.sort_by_key(|x| x.0);
+    l.into_iter().map(|x| x.1).collect()
 }
 
 fn run_resolver(name: &str, j: &Job) -> Found {
     match name {
+        "vix" => res_vix(j),
         "solis" => res_solis(j),
         "cno" => res_cno(j),
         "vidrift" => res_vidrift(j),
         "bingr" => res_bingr(j),
         "a11" => res_a11(j),
-        _ => Default::default(),
+        _ => (Vec::new(), Vec::new(), "unknown source".into()),
     }
 }
 
-/// probes one stream: Some(playlist text) for HLS, Some("") for a direct video file, None for an error page
-fn probe(c: &Cand) -> Option<String> {
-    let r = http::get(&c.url).ua(if c.ua.is_empty() { CINE_AGENT } else { &c.ua }).referer(&c.referer).timeout(10.0).range(65536).send().ok()?;
+/// HLS from these hosts hides its segments behind other extensions (.png, .jpg, .webp), which ffmpeg refuses otherwise
+const PICKY: &str = "demuxer-lavf-o=extension_picky=0";
+
+/// `range`: only the first that many bytes (0 = all of it)
+fn fetch(url: &str, c: &Cand, range: u64) -> Result<http::Resp, String> {
+    let r = http::get(url).ua(if c.ua.is_empty() { CINE_AGENT } else { &c.ua }).referer(&c.referer).timeout(8.0);
+    if range > 0 { r.range(range) } else { r }.send()
+}
+
+/// the first media url of a playlist: its init section (EXT-X-MAP) or its first segment
+fn first_media(pl: &str, base: &str) -> Option<String> {
+    for l in pl.lines().map(str::trim) {
+        if l.starts_with("#EXT-X-MAP:") {
+            return Some(crate::model::resolve(base, util::between(l, "URI=\"", "\"")));
+        }
+        if !l.is_empty() && !l.starts_with('#') {
+            return Some(crate::model::resolve(base, l));
+        }
+    }
+    None
+}
+
+/// probes one stream all the way down to real video bytes, so a dead video server is found before the player opens:
+/// the master playlist, the variant mpv will play (the best one) and its first segment. Ok(playlist text) for HLS,
+/// Ok("") for a direct video file, Err(reason)
+fn probe(c: &Cand) -> Result<String, String> {
+    let r = fetch(&c.url, c, 65536)?;
     if !r.ok() {
-        return None;
+        return Err(why(&Ok(r)));
     }
-    if r.body.starts_with("#EXTM3U") {
-        return Some(r.body);
+    if !r.body.starts_with("#EXTM3U") {
+        let head: String = r.body.chars().take(400).collect::<String>().to_lowercase();
+        let bad = head.is_empty() || ["<html", "<!doctype", "error code", "\"error\""].iter().any(|m| head.contains(m));
+        return if bad { Err(why(&Ok(r))) } else { Ok(String::new()) };
     }
-    let head: String = r.body.chars().take(400).collect::<String>().to_lowercase();
-    let bad = head.is_empty() || ["<html", "<!doctype", "error code", "\"error\""].iter().any(|m| head.contains(m));
-    (!bad).then(String::new)
+    let master = r.body;
+    let (vars, _) = crate::model::parse_master(&master, &c.url);
+    let (pl, base) = match vars.first() {
+        Some((_, v)) => {
+            let r = fetch(v, c, 0).map_err(|e| format!("video server: {e}"))?;
+            if !r.ok() || !r.body.starts_with("#EXTM3U") {
+                return Err(format!("video server: {}", why(&Ok(r))));
+            }
+            (r.body, v.clone())
+        }
+        None => (master.clone(), c.url.clone()),
+    };
+    if let Some(seg) = first_media(&pl, &base) {
+        let r = fetch(&seg, c, 1024).map_err(|e| format!("video server: {e}"))?;
+        if !r.ok() || r.body.is_empty() {
+            return Err(format!("video server: {}", why(&Ok(r))));
+        }
+    }
+    Ok(master)
 }
 
-/// episode `ep`: every resolver at once, every stream probed at once, the first in preference order that answers wins
-pub fn stream(id: &str, ep: &str) -> Option<Stream> {
-    let tmdb = tmdb(id)?;
+fn links_of(c: &Cand, playlist: &str) -> Vec<(String, String)> {
+    if playlist.contains("#EXT-X-STREAM-INF") {
+        parse_master(playlist, &c.url)
+    } else {
+        vec![(if c.quality.is_empty() { "1080p".into() } else { c.quality.clone() }, c.url.clone())]
+    }
+}
+
+fn opts_of(c: &Cand, playlist: &str) -> String {
+    // never force demuxer-lavf-format=hls: mpv applies it to every file, the subtitle file too
+    let hls = playlist.starts_with("#EXTM3U") || c.url.contains(".m3u8") || c.name == "vix";
+    let mut o: Vec<&str> = c.opts.split('|').filter(|x| !x.is_empty()).collect();
+    if hls && !o.contains(&PICKY) {
+        o.push(PICKY);
+    }
+    o.join("|")
+}
+
+/// a stream that works is held back this long for a better-ranked source still being asked or probed
+const GRACE: std::time::Duration = std::time::Duration::from_millis(2000);
+/// the whole search gives up after this (a probe is at most three 8s requests)
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(25);
+
+enum Ev {
+    Res(usize, Found),
+    Probe(usize, Result<String, String>),
+}
+
+struct Gathered {
+    /// (resolver, what it found), only the resolvers that answered
+    found: Vec<(String, Found)>,
+    cands: Vec<Cand>,
+    /// (stream name, why its probe failed)
+    fails: Vec<(String, String)>,
+    /// (index into cands, playlist)
+    won: Option<(usize, String)>,
+}
+
+/// every resolver at once; each stream is probed the moment its resolver answers (not once all of them have), so a
+/// slow or hung resolver no longer holds up the others. The best-ranked working stream wins, or, GRACE after the
+/// first stream works, the best-ranked one working by then
+fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
+    use std::sync::mpsc;
+    use std::time::Instant;
+    let (tx, rx) = mpsc::channel::<Ev>();
+    for (i, n) in names.iter().enumerate() {
+        let (tx, j, n) = (tx.clone(), job.clone(), n.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Ev::Res(i, run_resolver(&n, &j)));
+        });
+    }
+    let spawn_probe = |k: usize, c: Cand| {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Ev::Probe(k, probe(&c)));
+        });
+    };
+    let mut found: Vec<Option<Found>> = vec![None; names.len()];
+    // (resolver index, stream), in arrival order; state: None = not probed yet / probing
+    let mut cands: Vec<(usize, Cand)> = Vec::new();
+    let mut state: Vec<Option<Result<String, String>>> = Vec::new();
+    let mut held: Vec<usize> = Vec::new(); // hosts that failed lately: probed only when nothing else works
+    let mut probing = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    let (start, mut first_ok) = (Instant::now(), None::<Instant>);
+    // the best-ranked working stream, and whether a better-ranked one may still turn up
+    let best = |found: &[Option<Found>], cands: &[(usize, Cand)], state: &[Option<Result<String, String>>], held: &[usize]| {
+        let mut blocked = false;
+        for (i, f) in found.iter().enumerate() {
+            if f.is_none() {
+                blocked = true;
+                continue;
+            }
+            for (k, _) in cands.iter().enumerate().filter(|(_, (r, _))| *r == i) {
+                match &state[k] {
+                    Some(Ok(_)) => return Some((k, blocked)),
+                    None if !held.contains(&k) => blocked = true,
+                    _ => {}
+                }
+            }
+        }
+        None
+    };
+    let won = loop {
+        if let Some((k, blocked)) = best(&found, &cands, &state, &held) {
+            let waited = first_ok.map(|t| t.elapsed() >= GRACE).unwrap_or(false);
+            if !blocked || waited || start.elapsed() >= DEADLINE {
+                break Some(k);
+            }
+        }
+        let resolvers_done = found.iter().all(Option::is_some);
+        if resolvers_done && probing == 0 {
+            if held.is_empty() {
+                break None;
+            }
+            for k in std::mem::take(&mut held) {
+                probing += 1;
+                spawn_probe(k, cands[k].1.clone());
+            }
+            continue;
+        }
+        if start.elapsed() >= DEADLINE {
+            break None;
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(Ev::Res(i, f)) => {
+                for c in f.0.iter().filter(|c| seen.insert(c.url.clone())) {
+                    let k = cands.len();
+                    cands.push((i, c.clone()));
+                    state.push(None);
+                    if crate::miruro::host_dead(&crate::miruro::host_of(&c.url)) {
+                        held.push(k);
+                    } else {
+                        probing += 1;
+                        spawn_probe(k, c.clone());
+                    }
+                }
+                found[i] = Some(f);
+            }
+            Ok(Ev::Probe(k, r)) => {
+                probing -= 1;
+                match &r {
+                    Ok(_) => {
+                        first_ok.get_or_insert_with(Instant::now);
+                    }
+                    // a source that just doesn't have this title is not a dead host
+                    Err(e) if !e.ends_with("doesn't have it") => crate::miruro::dead_note(&crate::miruro::host_of(&cands[k].1.url)),
+                    Err(_) => {}
+                }
+                state[k] = Some(r);
+            }
+            Err(_) => {}
+        }
+    };
+    // subtitles: when no English track is in yet, give the resolvers still asking a moment longer
+    let has_en = |found: &[Option<Found>]| found.iter().flatten().any(|f| f.1.iter().any(|(l, _)| l.starts_with("en")));
+    if won.is_some() && !has_en(&found) {
+        let until = Instant::now() + std::time::Duration::from_millis(1500);
+        while !has_en(&found) && found.iter().any(Option::is_none) {
+            let Some(left) = until.checked_duration_since(Instant::now()) else { break };
+            match rx.recv_timeout(left) {
+                Ok(Ev::Res(i, f)) => found[i] = Some(f),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    let fails = cands.iter().zip(&state).filter_map(|((_, c), s)| match s {
+        Some(Err(e)) => Some((c.name.clone(), e.clone())),
+        _ => None,
+    });
+    let fails = fails.collect();
+    // streams in preference order (resolver order, then the resolver's own order), not arrival order
+    let mut order: Vec<usize> = (0..cands.len()).collect();
+    order.sort_by_key(|&k| cands[k].0);
+    let won = won.map(|k| (order.iter().position(|&x| x == k).unwrap_or(0), state[k].clone().and_then(Result::ok).unwrap_or_default()));
+    Gathered {
+        found: names.iter().cloned().zip(found).filter_map(|(n, f)| f.map(|f| (n, f))).collect(),
+        cands: order.into_iter().map(|k| cands[k].1.clone()).collect(),
+        fails,
+        won,
+    }
+}
+
+/// episode `ep`: every resolver at once, every stream probed at once, the first in preference order that answers wins.
+/// The rest go along as fallbacks for the player. Err says, per source, why nothing played
+pub fn stream(id: &str, ep: &str) -> Result<Stream, String> {
+    let tmdb = tmdb(id).ok_or("no TMDB id for it, so no source can be asked")?;
     let tv = id.starts_with("tv-");
     let (s, e) = if tv {
         if crate::episodes::se_of(id, ep).is_none() {
             episodes(id, false);
         }
-        crate::episodes::se_of(id, ep)?
+        crate::episodes::se_of(id, ep).ok_or("unknown episode")?
     } else {
         (String::new(), String::new())
     };
-    let job = Job { id: id.to_string(), tmdb, tv, s, e };
+    let job = std::sync::Arc::new(Job { id: id.to_string(), tmdb, tv, s, e });
     let names = cfg().resolvers.clone();
-    let found: Vec<(String, Found)> = std::thread::scope(|sc| {
-        let h: Vec<_> = names.iter().map(|n| { let j = &job; sc.spawn(move || (n.clone(), run_resolver(n, j))) }).collect();
-        h.into_iter().filter_map(|x| x.join().ok()).collect()
-    });
-    let mut seen = std::collections::HashSet::new();
-    let cands: Vec<Cand> = found.iter().flat_map(|(_, f)| f.0.clone()).filter(|c| seen.insert(c.url.clone())).collect();
-    if cands.is_empty() {
-        return None;
+    // the subtitle index is asked alongside the stream search (it is not a resolver: it has no streams to wait for)
+    let (wtx, wrx) = std::sync::mpsc::channel();
+    let wing_since = std::time::Instant::now();
+    if cfg().wing_subs {
+        let j = job.clone();
+        std::thread::spawn(move || {
+            let _ = wtx.send(wing_subs(&j));
+        });
     }
-    let (win, playlist) = crate::miruro::race(&cands, |c| crate::miruro::host_of(&c.url), |c: Cand| probe(&c))?;
+    let g = gather(job, &names);
+    let (found, cands, fails) = (g.found, g.cands, g.fails);
+    let Some((win, playlist)) = g.won else {
+        // "cno: doesn't have it · solis: over its daily quota · …"
+        let mut why = Vec::new();
+        for n in &names {
+            let w = match found.iter().find(|(x, _)| x == n) {
+                None => "no answer in time".to_string(),
+                Some((_, f)) if !f.2.is_empty() => f.2.clone(),
+                Some((_, f)) => {
+                    let base = |x: &str| x.split('/').next().unwrap_or("").to_string();
+                    let mine: Vec<&String> = fails.iter().filter(|(c, _)| base(c) == *n).map(|(_, e)| e).collect();
+                    if f.0.is_empty() { "doesn't have it".into() } else if let Some(e) = mine.first() { (*e).clone() } else { "no answer in time".into() }
+                }
+            };
+            why.push(format!("{n}: {w}"));
+        }
+        return Err(why.join(" · "));
+    };
     let c = &cands[win];
     // english subtitles of every resolver, the winner's first; the player takes the first one that answers
     let wname = c.name.split('/').next().unwrap_or("");
@@ -383,15 +689,23 @@ pub fn stream(id: &str, ep: &str) -> Option<Stream> {
             }
         }
     }
-    // HLS from these hosts often hides its segments behind other extensions (.png, .jpg), which ffmpeg refuses.
-    // Never force demuxer-lavf-format=hls: mpv applies it to every file, the subtitle file too
-    let opts = if playlist.starts_with("#EXTM3U") { "demuxer-lavf-o=extension_picky=0".to_string() } else { c.opts.clone() };
-    let links = if playlist.contains("#EXT-X-STREAM-INF") {
-        parse_master(&playlist, &c.url)
-    } else {
-        vec![(if c.quality.is_empty() { "1080p".into() } else { c.quality.clone() }, c.url.clone())]
-    };
-    Some(Stream { links, referer: c.referer.clone(), ua: c.ua.clone(), opts, sub_cands, note: c.name.clone(), ..Default::default() })
+    // then wing.st's; it answers in well under a second, so this rarely waits (and never past 3s from the start)
+    let left = std::time::Duration::from_secs(3).saturating_sub(wing_since.elapsed());
+    for url in wrx.recv_timeout(left).unwrap_or_default() {
+        if sseen.insert(url.clone()) {
+            sub_cands.push(SubCand { url, ..Default::default() });
+        }
+    }
+    // fallbacks: every other stream that did not fail its probe, in preference order
+    let failed: std::collections::HashSet<String> = fails.iter().map(|(n, _)| n.clone()).collect();
+    let alts = cands
+        .iter()
+        .enumerate()
+        .filter(|(i, x)| *i != win && !failed.contains(&x.name))
+        .take(8)
+        .map(|(_, x)| Alt { link: x.url.clone(), referer: x.referer.clone(), hdr: String::new(), ua: x.ua.clone(), opts: opts_of(x, ""), note: x.name.clone() })
+        .collect();
+    Ok(Stream { links: links_of(c, &playlist), referer: c.referer.clone(), ua: c.ua.clone(), opts: opts_of(c, &playlist), sub_cands, note: c.name.clone(), alts, ..Default::default() })
 }
 
 /// the master itself first (mpv picks the best variant and the default audio); single variants only when they carry

@@ -20,7 +20,12 @@ import {
 } from "./lib";
 import { MalStatusActions } from "./mal-actions";
 import { CineItem } from "./movies";
-import { PlayAsActions, startPlayback, usePlayback } from "./options";
+import {
+  DownloadActions,
+  PlayAsActions,
+  startPlayback,
+  usePlayback,
+} from "./options";
 
 function ResultItem({
   r,
@@ -179,6 +184,11 @@ function ResultItem({
             }
           />
           <PlayAsActions id={r.id} title={r.title} />
+          <DownloadActions
+            id={r.id}
+            title={r.title}
+            opts={{ audio: pb.audio, quality: pb.quality }}
+          />
           <MalStatusActions
             malId={mal?.id}
             title={r.title}

@@ -154,6 +154,14 @@
       "title": "Letterboxd username",
       "description": "Your public Letterboxd username: shows your ratings, diary and watchlist (no password needed).",
       "placeholder": "username"
+    },
+    {
+      "name": "downloadDir",
+      "type": "textfield",
+      "required": false,
+      "title": "Download folder",
+      "description": "Where downloaded movies and episodes go (a folder per show).",
+      "default": "~/Downloads/ani"
     }
   ],
   "dependencies": {

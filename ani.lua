@@ -165,12 +165,17 @@ end
 mp.register_script_message("prev", function() go("prev", "Previous episode…") end)
 
 local started = false -- the stream was handed to mpv (early-open mode)
+local switching = 0    -- loadfile calls of our own: the end-file they cause must not close the player
+local try_next         -- set below: moves on to the next fallback source, false when there is none
 
 mp.register_event("end-file", function(ev)
+    if switching > 0 then switching = switching - 1; return end
     if ev.reason == "eof" then
         reached_eof = true
         if auto_next and action == "" then action = "autonext" end
     end
+    -- a stream that fails to open, or breaks off mid-episode: the next source, at the same position
+    if started and ev.reason == "error" and try_next and try_next() then return end
     -- mpv was started idle, so it has to be closed by hand when the episode ends or fails to load
     if started and ev.reason ~= "redirect" then mp.commandv("quit") end
 end)
@@ -207,21 +212,63 @@ if opts.load ~= "" then
             mp.add_timeout(2.5, function() mp.commandv("quit") end)
             return
         end
-        if kv.referrer and kv.referrer ~= "" then mp.set_property("referrer", kv.referrer) end
-        if kv.hdr and kv.hdr ~= "" then mp.set_property_native("http-header-fields", { kv.hdr }) end
-        if kv.audio and kv.audio ~= "" then mp.set_property_native("audio-files", { kv.audio }) end
-        if kv.start and kv.start ~= "" then mp.set_property("start", kv.start) end
-        -- movie/series hosts: their own user agent, and options like demuxer-lavf-o ("prop=value|prop=value")
-        if kv.ua and kv.ua ~= "" then mp.set_property("user-agent", kv.ua) end
-        if kv.opts and kv.opts ~= "" then
-            for pair in kv.opts:gmatch("[^|]+") do
-                local k, v = pair:match("^([^=]+)=(.*)$")
-                if k then mp.set_property(k, v) end
+        -- the stream and its fallbacks ("alt=link\treferrer\thdr\tua\topts\tnote" lines, best first)
+        local srcs = { { link = kv.link, referrer = kv.referrer, hdr = kv.hdr, ua = kv.ua, opts = kv.opts, note = kv.note } }
+        for line in data:gmatch("alt=([^\n]*)") do
+            local f = {}
+            for x in (line .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = x end
+            if f[1] and f[1] ~= "" then
+                srcs[#srcs + 1] = { link = f[1], referrer = f[2], hdr = f[3], ua = f[4], opts = f[5], note = f[6] }
             end
         end
+        if kv.audio and kv.audio ~= "" then mp.set_property_native("audio-files", { kv.audio }) end
+        if kv.start and kv.start ~= "" then mp.set_property("start", kv.start) end
+        local default_ua = mp.get_property("user-agent")
+        local touched = {} -- options a source set, put back before the next one: prop -> original value
+        local cur, playing, load_timer = 0, false, nil
+        local function open(i, resume_at, replacing)
+            local sv = srcs[i]
+            cur = i
+            if i > 1 then mp.set_property_native("audio-files", {}) end -- the first source's separate audio track
+            for k, v in pairs(touched) do mp.set_property(k, v) end
+            touched = {}
+            mp.set_property("referrer", sv.referrer or "")
+            mp.set_property_native("http-header-fields", (sv.hdr and sv.hdr ~= "") and { sv.hdr } or {})
+            -- movie/series hosts: their own user agent, and options like demuxer-lavf-o ("prop=value|prop=value")
+            mp.set_property("user-agent", (sv.ua and sv.ua ~= "") and sv.ua or default_ua)
+            for pair in (sv.opts or ""):gmatch("[^|]+") do
+                local k, v = pair:match("^([^=]+)=(.*)$")
+                if k then
+                    if touched[k] == nil then touched[k] = mp.get_property(k) or "" end
+                    mp.set_property(k, v)
+                end
+            end
+            if resume_at then mp.set_property("start", string.format("%.1f", resume_at)) end
+            playing = false
+            -- replacing a file that is still open makes mpv end it: that end-file is ours, not the episode's
+            if replacing then switching = switching + 1 end
+            started = true
+            mp.commandv("loadfile", sv.link, "replace")
+            -- a source that never gets to the first frame (a stalled video server) is given up after 20 s
+            if load_timer then load_timer:kill() end
+            if i < #srcs then
+                load_timer = mp.add_timeout(tonumber(os.getenv("ANI_CLI_SOURCE_TIMEOUT") or "") or 20, function()
+                    if not playing and cur == i then try_next(true) end
+                end)
+            end
+        end
+        try_next = function(replacing)
+            if cur >= #srcs then return false end
+            local was = srcs[cur].note or "the source"
+            local at = playing and last_pos > 5 and last_pos or nil
+            set_state("loading", "Trying another source…")
+            mp.osd_message(was .. " failed, trying " .. (srcs[cur + 1].note or "the next source") .. "…", 3)
+            open(cur + 1, at, replacing)
+            return true
+        end
+        mp.register_event("file-loaded", function() playing = true; if load_timer then load_timer:kill() end end)
         set_state("loading", "Loading episode…")
-        started = true
-        mp.commandv("loadfile", kv.link, "replace")
+        open(1)
         -- the subtitle file is fetched on the side (a slow host must not hold the video back)
         local sub_timer
         local sub_waited = mp.get_time()

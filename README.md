@@ -184,11 +184,14 @@ window.
   command **Close Stuck Player**.
 - **Auto-hide**: the dock and the cursor hide 2.4 s after the mouse stops, also when it rests on the dock or a screen
   edge; on a button they stay 6 s, while paused 5 s.
-- **Subtitle settings**: `CC` (or the `c` key) opens a popover with track list, size, delay, position, caption colour (7 Catppuccin colours),
+- **Subtitle settings**: `CC` (or the `c` key) opens a popover with track list, size, delay (**Heard it first** /
+  **Saw it first** buttons, 0.1 s a click; the value resets it), position, caption colour (7 Catppuccin colours),
   **outline** thickness, **shadow** distance and a **background** box (off, 25–100 % opacity). With the box on the outline
   becomes its padding and the shadow is off (mpv uses one colour for both). The last row, **Video bars**, picks the colour
   of the bars above and below the picture (black or a Mocha shade). Everything but the delay persists in
   `~/.local/state/ani-cli/mpv-subs.conf`.
+- Double-clicking the controls or a popover never toggles fullscreen (quick clicks on buttons used to); double-clicking
+  the video still does.
 - `mpv-ui/mpv.conf` uses mpv's `high-quality` profile and opens at native video size.
 - Loaded with `--config-dir`, so `~/.config/mpv` is untouched; skip/resume/tracking keep working. `ANI_CLI_MPV_UI=0` turns it off.
 

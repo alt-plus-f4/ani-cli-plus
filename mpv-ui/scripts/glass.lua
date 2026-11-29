@@ -34,6 +34,7 @@ local load_anim, load_text, load_since = 0, "Loading episode…", nil
 local bar_anim, bar_since = 0, nil -- the loading bar while seeking / buffering
 local amul, yoff, anim, pop_anim, last_tick, appearing, ub = 1, 0, 0, 0, nil, false, 1 -- animation state; ub = unscaled ui unit
 local dragging, hover, binding_on, popup = nil, nil, false, opts.pop == "1" or opts.pop == "2" or opts.pop == "3"
+local dbl_on = false -- the double-click swallow binding (update_binding)
 -- which popover is open (for screenshots: pop=2 opens the shortcuts one, pop=3 the Auto skip dropdown)
 local pop_kind = opts.pop == "2" and "keys" or opts.pop == "3" and "skip" or "subs"
 local w, h, u = 1280, 720, 1
@@ -393,7 +394,7 @@ local function draw_popover()
     local tracks = sub_tracks()
     local shown = math.min(#tracks, 4)
     local row, pw = 33 * u, 372 * u
-    local ph = (52 + 14) * u + (shown + 1) * row + 8 * row + 22 * u
+    local ph = (52 + 14) * u + (shown + 1) * row + 8 * row + 22 * u + 58 * u -- + the delay buttons under their row
     local x = g.pop.right - pw
     local y = g.pop.bottom - ph
     add_hit("pop", "rect", x, y, pw, ph)
@@ -433,7 +434,38 @@ local function draw_popover()
         cy = cy + row
     end
     stepper("Size", string.format("%d%%", math.floor((mp.get_property_number("sub-scale") or 1) * 100 + 0.5)), "size-", "size+")
-    stepper("Delay", string.format("%+.1fs", mp.get_property_number("sub-delay") or 0), "delay-", "delay+")
+    -- delay: two wide buttons named for what you notice (no need to know which sign means what), the value above
+    -- them; when it is not 0 the value doubles as a reset button
+    local d = mp.get_property_number("sub-delay") or 0
+    label("Delay", x + 24 * u, cy + row / 2, 15 * u, C.sub, 0, 4, false)
+    local zero = math.abs(d) < 0.05
+    local dv = zero and "In sync" or string.format("%+.1fs", d)
+    local rx = x + pw - 24 * u
+    if zero then
+        label(dv, rx, cy + row / 2, 14 * u, C.overlay, 0, 6, false)
+    else
+        local rw = (#dv * 8.2 + 64) * u
+        local hot = hover == "delay0"
+        shape(rrect(rx - rw, cy + row / 2 - 12 * u, rw, 24 * u, 12 * u), { hot and C.text or "ffffff", hot and 200 or 226 })
+        add_hit("delay0", "rect", rx - rw, cy + row / 2 - 12 * u, rw, 24 * u)
+        label(dv, rx - rw + 12 * u, cy + row / 2, 14 * u, C.text, 0, 4, true)
+        label("reset", rx - 12 * u, cy + row / 2, 12 * u, C.overlay, 0, 6, false)
+    end
+    cy = cy + row
+    local gap, bh = 10 * u, 50 * u
+    local bw = (pw - 48 * u - gap) / 2
+    local function dbtn(id, i, title, note)
+        local bx = x + 24 * u + (i - 1) * (bw + gap)
+        local hot = hover == id
+        shape(rrect(bx, cy, bw, bh, 14 * u), { hot and C.text or "ffffff", hot and 200 or 224 }, { "ffffff", hot and 200 or 222 }, 1 * u)
+        add_hit(id, "rect", bx, cy, bw, bh)
+        label(title, bx + bw / 2, cy + bh / 2 - 8 * u, 15 * u, C.text, 0, 5, true)
+        label(note, bx + bw / 2, cy + bh / 2 + 11 * u, 11.5 * u, C.overlay, 0, 5, false)
+    end
+    -- heard the line before it showed: the subtitles are late, so they come sooner (less delay); saw it first: later
+    dbtn("delay-", 1, "Heard it first", "show subtitles sooner")
+    dbtn("delay+", 2, "Saw it first", "show subtitles later")
+    cy = cy + bh + 8 * u
     stepper("Position", string.format("%d", mp.get_property_number("sub-pos") or 100), "pos-", "pos+")
 
     label("Colour", x + 24 * u, cy + row / 2, 15 * u, C.sub, 0, 4, false)
@@ -863,6 +895,7 @@ local function on_click(ev)
     elseif id == "size+" then step("sub-scale", 0.1, 0.4, 3, 2)
     elseif id == "delay-" then step("sub-delay", -0.1, -60, 60, 1)
     elseif id == "delay+" then step("sub-delay", 0.1, -60, 60, 1)
+    elseif id == "delay0" then mp.set_property_number("sub-delay", 0); save_subs()
     elseif id == "pos-" then step("sub-pos", -3, 0, 150, 0)
     elseif id == "pos+" then step("sub-pos", 3, 0, 150, 0)
     elseif id and id:find("^color:") then mp.set_property("sub-color", "#" .. id:sub(7)); save_subs()
@@ -885,6 +918,15 @@ local function update_binding()
         mp.add_forced_key_binding("mbtn_left", "glass_click", on_click, { complex = true }); binding_on = true
     elseif not want and binding_on then
         mp.remove_key_binding("glass_click"); binding_on = false
+    end
+    -- mpv sends a double click as its own key (mbtn_left_dbl), bound to fullscreen by default: on the HUD (its
+    -- background too) or with a popover open it is swallowed, so quick clicks on buttons never toggle fullscreen.
+    -- Double-clicking the video itself still does
+    local eat = hover ~= nil or dragging ~= nil or popup
+    if eat and not dbl_on then
+        mp.add_forced_key_binding("mbtn_left_dbl", "glass_dbl", function() end); dbl_on = true
+    elseif not eat and dbl_on then
+        mp.remove_key_binding("glass_dbl"); dbl_on = false
     end
 end
 

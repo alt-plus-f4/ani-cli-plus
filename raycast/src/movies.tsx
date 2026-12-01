@@ -7,6 +7,7 @@ import {
   List,
 } from "@raycast/api";
 import { usePromise } from "@raycast/utils";
+import { ReactNode } from "react";
 import { EpisodeList } from "./episodes";
 import {
   CineInfo,
@@ -24,10 +25,13 @@ export function CineItem({
   r,
   selected,
   quality,
+  children,
 }: {
   r: Result;
   selected: boolean;
   quality: string;
+  /** extra actions at the end (the search view's list/grid switch) */
+  children?: ReactNode;
 }) {
   // details + Letterboxd rating, only for the highlighted result (cached by ani for a day)
   const { data: info } = usePromise(
@@ -145,63 +149,85 @@ export function CineItem({
         />
       }
       actions={
-        <ActionPanel>
-          {movie ? (
-            <>
-              <Action
-                title="Play Movie"
-                icon={Icon.Play}
-                onAction={() =>
-                  startPlayback(r.id, r.title, "1", { quality }, r.title)
-                }
-              />
-              <PlayQualityActions
-                id={r.id}
-                title={r.title}
-                episode="1"
-                label={r.title}
-              />
-            </>
-          ) : (
-            <>
-              <Action.Push
-                title="Choose Episode"
-                icon={Icon.List}
-                target={<EpisodeList id={r.id} title={r.title} />}
-              />
-              <Action
-                title="Play Next or First Episode"
-                icon={Icon.Play}
-                shortcut={{ modifiers: ["cmd"], key: "p" }}
-                onAction={() =>
-                  startPlayback(r.id, r.title, undefined, { quality }, r.title)
-                }
-              />
-            </>
-          )}
-          <DownloadActions
-            id={r.id}
-            title={r.title}
-            movie={movie}
-            opts={{ quality }}
-          />
-          <ActionPanel.Section>
-            {movie ? (
-              <Action.OpenInBrowser
-                title="Open on Letterboxd"
-                url={lb?.url ?? `https://letterboxd.com/imdb/${imdb}/`}
-                shortcut={{ modifiers: ["cmd"], key: "l" }}
-              />
-            ) : null}
-            <Action.OpenInBrowser
-              title="Open on IMDb"
-              url={`https://www.imdb.com/title/${imdb}/`}
-              shortcut={{ modifiers: ["cmd"], key: "i" }}
-            />
-          </ActionPanel.Section>
-        </ActionPanel>
+        <CineActions r={r} quality={quality} lbUrl={lb?.url}>
+          {children}
+        </CineActions>
       }
     />
+  );
+}
+
+/** a movie's or series' actions, shared by the list and the poster grid */
+export function CineActions({
+  r,
+  quality,
+  lbUrl,
+  children,
+}: {
+  r: Result;
+  quality: string;
+  lbUrl?: string;
+  children?: ReactNode;
+}) {
+  const movie = isMovie(r.id);
+  const imdb = r.id.replace(/^(mv|tv)-/, "");
+  return (
+    <ActionPanel>
+      {movie ? (
+        <>
+          <Action
+            title="Play Movie"
+            icon={Icon.Play}
+            onAction={() =>
+              startPlayback(r.id, r.title, "1", { quality }, r.title)
+            }
+          />
+          <PlayQualityActions
+            id={r.id}
+            title={r.title}
+            episode="1"
+            label={r.title}
+          />
+        </>
+      ) : (
+        <>
+          <Action.Push
+            title="Choose Episode"
+            icon={Icon.List}
+            target={<EpisodeList id={r.id} title={r.title} />}
+          />
+          <Action
+            title="Play Next or First Episode"
+            icon={Icon.Play}
+            shortcut={{ modifiers: ["cmd"], key: "p" }}
+            onAction={() =>
+              startPlayback(r.id, r.title, undefined, { quality }, r.title)
+            }
+          />
+        </>
+      )}
+      <DownloadActions
+        id={r.id}
+        title={r.title}
+        movie={movie}
+        opts={{ quality }}
+      />
+      <ActionPanel.Section>
+        {movie ? (
+          <Action.OpenInBrowser
+            title="Open on Letterboxd"
+            url={lbUrl ?? `https://letterboxd.com/imdb/${imdb}/`}
+            shortcut={{ modifiers: ["cmd"], key: "l" }}
+          />
+        ) : null}
+        <Action.OpenInBrowser
+          title="Open on IMDb"
+          url={`https://www.imdb.com/title/${imdb}/`}
+          shortcut={{ modifiers: ["cmd"], key: "i" }}
+        />
+      </ActionPanel.Section>
+      {children}
+    </ActionPanel>
   );
 }
 

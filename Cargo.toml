@@ -1,6 +1,6 @@
 [package]
 name = "ani-cli-plus"
-version = "6.2.1"
+version = "6.3.0"
 edition = "2021"
 description = "Anime, movies and series from the command line, with mpv, Raycast and tracking"
 license = "GPL-3.0-or-later"
@@ -18,6 +18,8 @@ getrandom = "0.2"
 hmac = "0.12"
 sha2 = "0.10"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+# poster cards for the Raycast grid (ani --card-json): SVG drawn to PNG, Nunito built in
+resvg = { version = "0.45", default-features = false, features = ["text", "raster-images"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

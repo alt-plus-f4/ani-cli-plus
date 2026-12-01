@@ -3,7 +3,7 @@
 
 use crate::config::{cfg, die};
 use crate::http;
-use crate::model::{parse_master, Ep, Row, Stream, SubCand};
+use crate::model::{parse_master, Alt, Ep, Row, Stream, SubCand};
 use crate::util::{self, fresh, hash_of, write_atomic};
 use serde_json::{Map, Value};
 use std::sync::mpsc;
@@ -445,6 +445,24 @@ pub fn stream(id: &str, ep: &str, mode: &str, title_hint: &str) -> Option<Stream
     let mut seen = std::collections::HashSet::new();
     let (mine, rest): (Vec<_>, Vec<_>) = subs.into_iter().partition(|(p, _)| *p == c.provider);
     s.sub_cands = mine.into_iter().chain(rest).map(|x| x.1).filter(|x| seen.insert(x.url.clone())).collect();
+    // every other server, in miruro's order: the player falls back to them and lists them in its Source menu
+    let mut links = std::collections::HashSet::from([c.streams[0].1.clone()]);
+    s.alts = cands
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != win)
+        .filter_map(|(_, o)| {
+            // a master playlist (mpv picks the quality), or the best of the per-quality media playlists
+            let link = o.streams.iter().max_by_key(|(q, _)| q.trim_end_matches('p').parse::<u32>().unwrap_or(0)).map(|x| x.1.clone())?;
+            links.insert(link.clone()).then(|| Alt {
+                link,
+                referer: if o.referer.is_empty() { format!("{}/", cfg().miruro_base) } else { o.referer.clone() },
+                hdr: if o.origin.is_empty() { String::new() } else { format!("Origin: {}", o.origin) },
+                note: format!("miruro: {}/{} ({})", o.provider, o.server, o.track),
+                ..Default::default()
+            })
+        })
+        .collect();
     if playlist.contains("#EXT-X-STREAM-INF") {
         let (links, audio) = parse_master(&playlist, &c.streams[0].1);
         s.links = links;

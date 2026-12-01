@@ -324,7 +324,7 @@ end
 -- settings + shortcuts popover (only with ani.lua): the auto switches, then a cheat-sheet of the keys
 local KEYS = {
     { "Next episode", "n" }, { "Previous episode", "b" }, { "Skip opening / recap", "o" }, { "Skip ending", "e" },
-    { "Forward / back 85 s", "shift + ← →" }, { "Seek 5 s", "← →" }, { "Subtitle settings", "c" },
+    { "Forward / back 85 s", "shift + ← →" }, { "Seek 5 s", "← →" }, { "Subtitle settings", "c" }, { "Next source", "S" },
     { "Pause", "space" }, { "Mute", "m" }, { "Fullscreen", "f" },
 }
 local function draw_keys()
@@ -387,9 +387,40 @@ local function draw_skipmenu()
     item("skip_filler", "Filler episodes", "Next and auto-next jump over them", "F", mp.get_property_native("user-data/ani/skip_filler"))
 end
 
+-- the Source dropdown: every stream ani-cli found for this episode; picking one reloads it at the same moment
+local function draw_sourcemenu()
+    local names = mp.get_property_native("user-data/ani/sources") or {}
+    local cur = mp.get_property_native("user-data/ani/source")
+    local row, pw = 38 * u, 360 * u
+    local shown = math.min(#names, 10)
+    local ph = 52 * u + shown * row + 34 * u
+    local x = math.max(g.x0, math.min(w - g.x0 - pw, (g.src_cx or w / 2) - pw / 2))
+    local y = g.pop.bottom - ph
+    add_hit("pop", "rect", x, y, pw, ph)
+    glass(x, y, pw, ph, 18 * u)
+    label("Source", x + 24 * u, y + 28 * u, 17 * u, C.text, 0, 4, true)
+    local cy = y + 50 * u
+    for i = 1, shown do
+        local id, sel = "src:" .. i, i == cur
+        if hover == id then shape(rrect(x + 10 * u, cy, pw - 20 * u, row - 2 * u, 10 * u), { C.text, 232 }) end
+        add_hit(id, "rect", x + 10 * u, cy, pw - 20 * u, row - 2 * u)
+        local name = names[i]
+        if #name > 38 then name = name:sub(1, 37) .. "…" end
+        label(name, x + 52 * u, cy + row / 2 - 1 * u, 15 * u, sel and C.text or C.sub, 0, 4, sel)
+        if sel then
+            local kx, ky = x + 25 * u, cy + row / 2
+            shape(string.format("m %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f", kx, ky, kx + 4 * u, ky + 4.5 * u, kx + 12 * u, ky - 5 * u, kx + 4 * u, ky + 4.5 * u),
+                nil, { C.mauve, 0 }, 2.4 * u)
+        end
+        cy = cy + row
+    end
+    label("Keeps your place · S for the next one", x + 24 * u, cy + 14 * u, 12 * u, C.overlay, 0, 4, false)
+end
+
 -- ---------------------------------------------------------------- the popover
 local function draw_popover()
     if pop_kind == "keys" then return draw_keys() end
+    if pop_kind == "src" then return draw_sourcemenu() end
     if pop_kind == "skip" then return draw_skipmenu() end
     local tracks = sub_tracks()
     local shown = math.min(#tracks, 4)
@@ -715,8 +746,10 @@ local function draw()
 
     -- right pill: volume · Auto skip ▾ · Auto next · ? · CC · speed · fullscreen
     local show_auto = as_on ~= nil and w > 1050 * u
+    local srcs = mp.get_property_native("user-data/ani/sources")
+    local show_src = srcs and #srcs > 1
     local pw, cw, sph = 64 * u, 22 * u, 26 * u
-    local rw = 16 * u + 24 * u + 8 * u + 60 * u + 14 * u + (show_auto and (pw + cw + 6 * u + pw + 8 * u + step2) or 0) + 3 * step2 + 8 * u
+    local rw = 16 * u + 24 * u + 8 * u + 60 * u + 14 * u + (show_auto and (pw + cw + 6 * u + pw + 8 * u + step2) or 0) + (show_src and step2 or 0) + 3 * step2 + 8 * u
     local rx0 = w - g.x0 - rw
     amul = body
     add_hit("panel", "rect", rx0, g.dy, rw, ph)
@@ -776,6 +809,29 @@ local function draw()
         if keys_open then shape(circle(kx, cy, 16 * u), { C.mauve, 0 }) end
         label("?", kx, cy, 15 * u, keys_open and C.crust or (hover == "keys" and "ffffff" or C.text), 0, 5, 0.3)
         cx2 = kx + step2 / 2
+    end
+    if show_src then
+        -- Source: two opposed arrows (switch stream); lit while its dropdown is open
+        local scx = cx2 + step2 / 2
+        local open_ = popup and pop_kind == "src"
+        add_hit("src", "circle", scx, cy, 19 * u)
+        if hover == "src" and not open_ then shape(circle(scx, cy, 16 * u), { "ffffff", 222 }) end
+        if open_ then shape(circle(scx, cy, 16 * u), { C.mauve, 0 }) end
+        local ic = open_ and C.crust or (hover == "src" and "ffffff" or C.text)
+        local a, b, hy = 8 * u, 4 * u, 4 * u
+        -- ASS closes every path, so each stroke runs out and back (like the checkmark)
+        local function arrow(x0, x1, yy)
+            local d = x1 > x0 and -b or b
+            shape(string.format("m %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f", x0, yy, x1, yy, x1 + d, yy - b, x1, yy, x1 + d, yy + b, x1, yy), nil, { ic, 0 }, 2 * u)
+        end
+        arrow(scx - a, scx + a, cy - hy)
+        arrow(scx + a, scx - a, cy + hy)
+        g.src_cx = scx
+        if hover == "src" and not open_ then
+            local n = mp.get_property_native("user-data/ani/source")
+            tooltip(scx, "Source: " .. ((n and srcs[n]) or "?") .. " · switch")
+        end
+        cx2 = cx2 + step2
     end
     local ccx = cx2 + step2 / 2
     local sub_on = mp.get_property("sid") ~= "no"
@@ -888,6 +944,8 @@ local function on_click(ev)
     elseif id == "auto_next" then mp.commandv("script-message-to", "ani", "toggle", "next")
     elseif id == "skip_filler" then mp.commandv("script-message-to", "ani", "toggle", "filler")
     elseif id == "skip_menu" then if popup and pop_kind == "skip" then popup = false else popup, pop_kind = true, "skip" end
+    elseif id == "src" then if popup and pop_kind == "src" then popup = false else popup, pop_kind = true, "src" end
+    elseif id and id:find("^src:") then popup = false; mp.commandv("script-message-to", "ani", "source", id:sub(5))
     elseif id == "light0" then mp.commandv("quit")
     elseif id == "light1" then mp.set_property_native("window-minimized", true)
     elseif id == "light2" then mp.commandv("cycle", "fullscreen")

@@ -2,12 +2,14 @@ import {
   Action,
   ActionPanel,
   Icon,
+  Grid,
   Image,
   LaunchProps,
   List,
 } from "@raycast/api";
-import { usePromise } from "@raycast/utils";
-import { useState } from "react";
+import { useLocalStorage, usePromise } from "@raycast/utils";
+import { ReactNode, useState } from "react";
+import { Card, useCardImage, useCards } from "./cards";
 import { EpisodeList } from "./episodes";
 import {
   Info,
@@ -19,7 +21,7 @@ import {
   mocha,
 } from "./lib";
 import { MalStatusActions } from "./mal-actions";
-import { CineItem } from "./movies";
+import { CineActions, CineItem } from "./movies";
 import {
   DownloadActions,
   PlayAsActions,
@@ -27,14 +29,143 @@ import {
   usePlayback,
 } from "./options";
 
+/** an anime's actions, shared by the list and the poster grid */
+function AnimeActions({
+  r,
+  pb,
+  mal,
+  onMalChange,
+  children,
+}: {
+  r: Result;
+  pb: ReturnType<typeof usePlayback>;
+  mal?: MalInfo | null;
+  onMalChange: () => void;
+  children?: ReactNode;
+}) {
+  return (
+    <ActionPanel>
+      <Action.Push
+        title="Choose Episode"
+        icon={Icon.List}
+        target={<EpisodeList id={r.id} title={r.title} />}
+      />
+      <Action
+        title="Play Next or First Episode"
+        icon={Icon.Play}
+        shortcut={{ modifiers: ["cmd"], key: "p" }}
+        onAction={() =>
+          startPlayback(r.id, r.title, undefined, {
+            audio: pb.audio,
+            quality: pb.quality,
+          })
+        }
+      />
+      <PlayAsActions id={r.id} title={r.title} />
+      <DownloadActions
+        id={r.id}
+        title={r.title}
+        opts={{ audio: pb.audio, quality: pb.quality }}
+      />
+      <MalStatusActions
+        malId={mal?.id}
+        title={r.title}
+        status={mal?.my?.status}
+        onDone={onMalChange}
+      />
+      {children}
+    </ActionPanel>
+  );
+}
+
+type View = "list" | "grid";
+
+/** ⌘⇧L: the list with its details pane (the default) or the poster grid */
+function ViewActions({
+  view,
+  setView,
+}: {
+  view: View;
+  setView: (v: View) => void;
+}) {
+  return (
+    <ActionPanel.Section title="View">
+      <Action
+        title={view === "list" ? "Show as Poster Grid" : "Show as List"}
+        icon={
+          view === "list" ? Icon.AppWindowGrid3x3 : Icon.AppWindowSidebarLeft
+        }
+        shortcut={{ modifiers: ["cmd", "shift"], key: "l" }}
+        onAction={() => setView(view === "list" ? "grid" : "list")}
+      />
+    </ActionPanel.Section>
+  );
+}
+
+/** a poster in the grid: badges baked in, and the hover overlay while it is selected */
+function PosterItem({
+  r,
+  selected,
+  card,
+  pb,
+  children,
+}: {
+  r: Result;
+  selected: boolean;
+  card?: Card;
+  pb: ReturnType<typeof usePlayback>;
+  children?: ReactNode;
+}) {
+  const cine = r.kind === "movie" || r.kind === "series";
+  const { data: mal, revalidate } = usePromise(
+    (t: string) => aniJson<MalInfo | null>(["--fresh", "--mal-json", t]),
+    [r.title],
+    { execute: selected && !cine },
+  );
+  const image = useCardImage(card, selected);
+  const subtitle = [card?.year, card?.rating ? `★ ${card.rating}` : ""]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <Grid.Item
+      id={r.id}
+      title={r.title}
+      subtitle={subtitle || r.hint?.replace(/^(anime|movie|series)( · )?/, "")}
+      keywords={[r.id]}
+      content={
+        image
+          ? { source: image }
+          : r.poster
+            ? { source: r.poster }
+            : cine
+              ? Icon.FilmStrip
+              : Icon.Video
+      }
+      actions={
+        cine ? (
+          <CineActions r={r} quality={pb.quality}>
+            {children}
+          </CineActions>
+        ) : (
+          <AnimeActions r={r} pb={pb} mal={mal} onMalChange={revalidate}>
+            {children}
+          </AnimeActions>
+        )
+      }
+    />
+  );
+}
+
 function ResultItem({
   r,
   selected,
   pb,
+  children,
 }: {
   r: Result;
   selected: boolean;
   pb: ReturnType<typeof usePlayback>;
+  children?: ReactNode;
 }) {
   // AniList details are only fetched for the highlighted result
   const { data: info } = usePromise(
@@ -166,36 +297,9 @@ function ResultItem({
         />
       }
       actions={
-        <ActionPanel>
-          <Action.Push
-            title="Choose Episode"
-            icon={Icon.List}
-            target={<EpisodeList id={r.id} title={r.title} />}
-          />
-          <Action
-            title="Play Next or First Episode"
-            icon={Icon.Play}
-            shortcut={{ modifiers: ["cmd"], key: "p" }}
-            onAction={() =>
-              startPlayback(r.id, r.title, undefined, {
-                audio: pb.audio,
-                quality: pb.quality,
-              })
-            }
-          />
-          <PlayAsActions id={r.id} title={r.title} />
-          <DownloadActions
-            id={r.id}
-            title={r.title}
-            opts={{ audio: pb.audio, quality: pb.quality }}
-          />
-          <MalStatusActions
-            malId={mal?.id}
-            title={r.title}
-            status={mal?.my?.status}
-            onDone={revalidateMal}
-          />
-        </ActionPanel>
+        <AnimeActions r={r} pb={pb} mal={mal} onMalChange={revalidateMal}>
+          {children}
+        </AnimeActions>
       }
     />
   );
@@ -244,6 +348,103 @@ export function SearchView({
   const results = all.filter((r) => keep(filter, r));
   const what =
     FILTERS.find((f) => f.value === filter)?.title.toLowerCase() ?? "anything";
+  // one setting for both search commands; the list (with its details pane) until you switch
+  const { value: stored, setValue: setView } = useLocalStorage<View>(
+    "searchView",
+    "list",
+  );
+  const view: View = stored ?? "list";
+  const cards = useCards(results, view === "grid");
+  const viewActions = (
+    <ViewActions view={view} setView={(v) => void setView(v)} />
+  );
+  const placeholder =
+    filter === "all" ? "Search anime, movies and series…" : `Search ${what}…`;
+  const emptyText = error
+    ? {
+        icon: Icon.ExclamationMark,
+        title: "Search failed",
+        description: error.message,
+      }
+    : query.length < 2
+      ? {
+          icon: Icon.Video,
+          title: "Search anime, movies & series",
+          description:
+            "Type at least two letters. The dropdown filters by kind, ⌘⇧L switches list and posters.",
+        }
+      : !isLoading && results.length === 0
+        ? {
+            icon: Icon.MagnifyingGlass,
+            title: "No results",
+            description: all.length
+              ? `Nothing in ${what} for “${query}” (${all.length} in other kinds).`
+              : `Nothing found for “${query}”.`,
+          }
+        : null;
+
+  if (view === "grid") {
+    // sections by kind, in the order they first come up in the results
+    const KIND = { anime: "Anime", movie: "Movies", series: "Series" } as const;
+    const kinds = [...new Set(results.map((r) => r.kind ?? "anime"))];
+    return (
+      <Grid
+        isLoading={isLoading}
+        throttle
+        filtering={false}
+        columns={5}
+        aspectRatio="2/3"
+        fit={Grid.Fit.Fill}
+        inset={Grid.Inset.Zero}
+        searchText={text}
+        onSearchTextChange={setText}
+        onSelectionChange={setSelected}
+        searchBarPlaceholder={placeholder}
+        searchBarAccessory={
+          <Grid.Dropdown
+            tooltip="Show"
+            storeValue
+            id={storeKey}
+            defaultValue={initialFilter}
+            onChange={(v) => setFilter(v as Filter)}
+          >
+            {FILTERS.map((f) => (
+              <Grid.Dropdown.Item
+                key={f.value}
+                value={f.value}
+                title={f.title}
+                icon={f.icon}
+              />
+            ))}
+          </Grid.Dropdown>
+        }
+      >
+        {emptyText ? (
+          <Grid.EmptyView
+            {...emptyText}
+            actions={<ActionPanel>{viewActions}</ActionPanel>}
+          />
+        ) : null}
+        {kinds.map((k) => (
+          <Grid.Section key={k} title={KIND[k]}>
+            {results
+              .filter((r) => (r.kind ?? "anime") === k)
+              .map((r) => (
+                <PosterItem
+                  key={r.id}
+                  r={r}
+                  selected={selected === r.id}
+                  card={cards.get(r.id)}
+                  pb={pb}
+                >
+                  {viewActions}
+                </PosterItem>
+              ))}
+          </Grid.Section>
+        ))}
+      </Grid>
+    );
+  }
 
   return (
     <List
@@ -254,11 +455,7 @@ export function SearchView({
       searchText={text}
       onSearchTextChange={setText}
       onSelectionChange={setSelected}
-      searchBarPlaceholder={
-        filter === "all"
-          ? "Search anime, movies and series…"
-          : `Search ${what}…`
-      }
+      searchBarPlaceholder={placeholder}
       searchBarAccessory={
         <List.Dropdown
           tooltip="Show"
@@ -278,27 +475,10 @@ export function SearchView({
         </List.Dropdown>
       }
     >
-      {error ? (
+      {emptyText ? (
         <List.EmptyView
-          icon={Icon.ExclamationMark}
-          title="Search failed"
-          description={error.message}
-        />
-      ) : query.length < 2 ? (
-        <List.EmptyView
-          icon={Icon.Video}
-          title="Search anime, movies & series"
-          description="Type at least two letters. The dropdown filters by kind."
-        />
-      ) : !isLoading && results.length === 0 ? (
-        <List.EmptyView
-          icon={Icon.MagnifyingGlass}
-          title="No results"
-          description={
-            all.length
-              ? `Nothing in ${what} for “${query}” (${all.length} in other kinds).`
-              : `Nothing found for “${query}”.`
-          }
+          {...emptyText}
+          actions={<ActionPanel>{viewActions}</ActionPanel>}
         />
       ) : null}
       {results.map((r) =>
@@ -308,9 +488,13 @@ export function SearchView({
             r={r}
             selected={selected === r.id}
             quality={pb.quality}
-          />
+          >
+            {viewActions}
+          </CineItem>
         ) : (
-          <ResultItem key={r.id} r={r} selected={selected === r.id} pb={pb} />
+          <ResultItem key={r.id} r={r} selected={selected === r.id} pb={pb}>
+            {viewActions}
+          </ResultItem>
         ),
       )}
     </List>

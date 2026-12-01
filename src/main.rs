@@ -2,6 +2,7 @@
 //! A rewrite of the ani-cli-plus shell script (itself a fork of pystardust/ani-cli, GPLv3). Same flags, same files,
 //! same JSON for the Raycast extension; the terminal side is plain commands (no fzf, no previews).
 
+mod cards;
 mod cine;
 mod config;
 mod episodes;
@@ -96,7 +97,7 @@ Accounts and setup
   --doctor · --clear-cache · -D, --delete (history) · -l, --logview · -V, --version
 JSON (for Raycast and scripts)
   --search-json Q · --episodes-json ID · --history-json · --info-json T · --mal-json T [--fresh]
-  --cine-json ID · --letterboxd-json [diary|watchlist] · --letterboxd-resolve SLUG · --mal-list-json [status]
+  --cine-json ID · --card-json {{title,poster,kind,rating,year}} · --letterboxd-json [diary|watchlist] · --letterboxd-resolve SLUG · --mal-list-json [status]
   --mark ID -e EP [--upto] [--unmark] [--mal-id N] · --mal-rate ID SCORE · --mal-status ID STATUS"
     );
     std::process::exit(0)
@@ -135,7 +136,7 @@ fn parse() -> Args {
             }
             "--id" => { a.id = Some(need(i, x)); a.source = "direct".into(); i += 1; }
             "--title" => { a.title = Some(need(i, x)); i += 1; }
-            "--search-json" | "--episodes-json" | "--mal-json" | "--info-json" | "--cine-json" | "--letterboxd-resolve" | "--_after" | "--_preview" => {
+            "--search-json" | "--episodes-json" | "--mal-json" | "--info-json" | "--cine-json" | "--card-json" | "--letterboxd-resolve" | "--_after" | "--_preview" => {
                 let v = argv.get(i + 1).cloned().unwrap_or_default();
                 act(&mut a, x, vec![v]);
                 i += 1;
@@ -224,6 +225,7 @@ fn run_action(a: &Args, name: &str, v: &[String]) -> ! {
         "--info-json" => print_opt(trackers::anilist_info(&arg())),
         "--mal-json" => print_opt(trackers::mal_info(&arg())),
         "--cine-json" => print_json(&cine::info(&arg())),
+        "--card-json" => print_json(&cards::card_json(&arg())),
         "--mal-list-json" => print_json(&trackers::mal_list(&arg())),
         "--letterboxd-json" => print_json(&letterboxd::lists_json(&arg())),
         "--letterboxd-resolve" => match letterboxd::resolve(&arg()) {

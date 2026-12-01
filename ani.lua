@@ -14,6 +14,10 @@
 --   ani-load=/path/to/load/file   mpv was opened before the stream was known: wait for ani-cli to write the link
 --                                 there (key=value lines, or fail=reason) and then play it. "<file>.skip" follows
 --                                 later with the skip ranges.
+--
+-- sources: the stream and its fallbacks are listed in user-data/ani/sources (user-data/ani/source = the one playing).
+--   S, or "script-message-to ani source <n>" (glass.lua's Source menu), reloads source n where you are; one that
+--   does not load goes back to the one that was playing, at the same time
 
 local opts = { skip = "", report = "", load = "", state = "" }
 require("mp.options").read_options(opts, "ani")
@@ -221,15 +225,22 @@ if opts.load ~= "" then
                 srcs[#srcs + 1] = { link = f[1], referrer = f[2], hdr = f[3], ua = f[4], opts = f[5], note = f[6] }
             end
         end
-        if kv.audio and kv.audio ~= "" then mp.set_property_native("audio-files", { kv.audio }) end
+        local audio = (kv.audio and kv.audio ~= "") and { kv.audio } or {}
+        mp.set_property_native("audio-files", audio)
         if kv.start and kv.start ~= "" then mp.set_property("start", kv.start) end
         local default_ua = mp.get_property("user-agent")
         local touched = {} -- options a source set, put back before the next one: prop -> original value
         local cur, playing, load_timer = 0, false, nil
+        local back_to = nil -- a source picked by hand that does not load: { i = the one that was playing, at = where }
+        local sub_file, subs_off = nil, false -- the fetched subtitle file: loadfile drops it, so it is added again
+        local names = {}
+        for i, sv in ipairs(srcs) do names[i] = ((sv.note or "") ~= "" and sv.note or ("Source " .. i)):gsub("^miruro: ", "") end
+        mp.set_property_native("user-data/ani/sources", names)
         local function open(i, resume_at, replacing)
             local sv = srcs[i]
             cur = i
-            if i > 1 then mp.set_property_native("audio-files", {}) end -- the first source's separate audio track
+            mp.set_property_native("user-data/ani/source", i)
+            mp.set_property_native("audio-files", i == 1 and audio or {}) -- the first source's separate audio track
             for k, v in pairs(touched) do mp.set_property(k, v) end
             touched = {}
             mp.set_property("referrer", sv.referrer or "")
@@ -251,13 +262,21 @@ if opts.load ~= "" then
             mp.commandv("loadfile", sv.link, "replace")
             -- a source that never gets to the first frame (a stalled video server) is given up after 20 s
             if load_timer then load_timer:kill() end
-            if i < #srcs then
+            if i < #srcs or back_to then
                 load_timer = mp.add_timeout(tonumber(os.getenv("ANI_CLI_SOURCE_TIMEOUT") or "") or 20, function()
                     if not playing and cur == i then try_next(true) end
                 end)
             end
         end
         try_next = function(replacing)
+            if back_to then
+                local b = back_to
+                back_to = nil
+                set_state("loading", "Going back…")
+                mp.osd_message(names[cur] .. " did not load, back to " .. names[b.i], 3)
+                open(b.i, b.at, replacing)
+                return true
+            end
             if cur >= #srcs then return false end
             local was = srcs[cur].note or "the source"
             local at = playing and last_pos > 5 and last_pos or nil
@@ -266,7 +285,29 @@ if opts.load ~= "" then
             open(cur + 1, at, replacing)
             return true
         end
-        mp.register_event("file-loaded", function() playing = true; if load_timer then load_timer:kill() end end)
+        mp.register_event("file-loaded", function()
+            playing = true
+            back_to = nil
+            if load_timer then load_timer:kill() end
+            if sub_file then
+                for _, t in ipairs(mp.get_property_native("track-list") or {}) do
+                    if t.type == "sub" and t["external-filename"] == sub_file then return end
+                end
+                mp.commandv("sub-add", sub_file, subs_off and "auto" or "select", "Subtitles", "en")
+            end
+        end)
+        -- switching by hand: the same moment (and pause state) on another source
+        local function switch(i)
+            if not i or i < 1 or i > #srcs or (i == cur and playing) then return end
+            local at = mp.get_property_number("time-pos") or (last_pos > 0 and last_pos or nil)
+            if playing then back_to = { i = cur, at = at } end
+            subs_off = mp.get_property("sid") == "no"
+            set_state("loading", "Switching to " .. names[i] .. "…")
+            mp.osd_message("Switching to " .. names[i] .. "…", 3)
+            open(i, at, true)
+        end
+        mp.register_script_message("source", function(n) switch(tonumber(n)) end)
+        mp.add_key_binding("S", "ani_next_source", function() if #srcs > 1 then switch(cur % #srcs + 1) end end)
         set_state("loading", "Loading episode…")
         open(1)
         -- the subtitle file is fetched on the side (a slow host must not hold the video back)
@@ -276,9 +317,10 @@ if opts.load ~= "" then
             local sb = read_all(opts.load .. ".sub")
             if sb or mp.get_time() - sub_waited > 30 then
                 sub_timer:kill()
+                -- added now if the video is up, else by the file-loaded handler above (and again after every switch)
                 if sb and sb ~= "" then
-                    local function add() mp.commandv("sub-add", sb, "select", "Subtitles", "en") end
-                    if mp.get_property_native("time-pos") ~= nil then add() else mp.register_event("file-loaded", add) end
+                    sub_file = sb
+                    if mp.get_property_native("time-pos") ~= nil then mp.commandv("sub-add", sb, "select", "Subtitles", "en") end
                 end
             end
         end)

@@ -103,6 +103,16 @@ impl Req {
         let l = self.limit;
         Self::finish(self.r.send_form(pairs), l)
     }
+    /// the raw body (images) when the request answered 2xx with something in it
+    pub fn bytes(self) -> Option<Vec<u8>> {
+        let resp = self.r.call().ok()?;
+        if !(200..300).contains(&resp.status()) {
+            return None;
+        }
+        let mut buf = Vec::new();
+        resp.into_reader().take(16 << 20).read_to_end(&mut buf).ok()?;
+        (!buf.is_empty()).then_some(buf)
+    }
     /// the body when the request answered 2xx with something in it
     pub fn text(self) -> Option<String> {
         self.send().ok().filter(|r| r.ok() && !r.body.is_empty()).map(|r| r.body)

@@ -108,6 +108,10 @@ the terminal. **Downloads**: ⌘⌥D downloads the movie or the selected episode
 here to the last, the whole season, all episodes). They run on in the background after Raycast closes and a
 notification opens the folder when done. Preferences: path to `ani` (default `~/.local/bin/ani`), player, provider,
 sub/dub, Letterboxd username, download folder.
+**Poster grid**: ⌘⇧L switches Search between the list with a details pane (the default) and a grid of posters
+grouped into Anime / Movies / Series, remembered between launches. Each poster carries its kind and rating; the
+selected one shows a cinejoy-style overlay (darkened, play button, title, year and rating). The cards are drawn by
+`ani --card-json` and cached in `~/.cache/ani-cli/cards`.
 It talks to the binary through the JSON commands below, unchanged from the shell version.
 
 Install: `install.sh --raycast`, or `cd raycast && npm install && npm run dev`, wait for the build, then Ctrl-C.
@@ -137,7 +141,8 @@ Install: `install.sh --raycast`, or `cd raycast && npm install && npm run dev`, 
 `--provider miruro|hianime` (or `ANI_CLI_PROVIDER`, or the Raycast preference) picks where anime comes from; **miruro**
 is the default. Every id remembers its provider (`miruro-<anilist id>` or the old HiAnime slug), so history keeps
 working whichever is active; old entries move to the active provider when the show has the very same title there.
-Miruro's servers are all probed at once and the best that answers plays. `ANI_CLI_MIRURO_URL` overrides the address.
+Miruro's servers are all probed at once and the best that answers plays; the others go to mpv as fallbacks and can be
+picked by hand there. `ANI_CLI_MIRURO_URL` overrides the address.
 
 ## Downloads
 `-d` saves instead of playing, at the chosen quality and sub/dub: movies as `~/Downloads/ani/Movie (Year).mp4`, episodes
@@ -166,7 +171,7 @@ volume; macOS traffic lights sit top left. Icons are real SVGs (Material Icons, 
 window.
 - **Keys** (mpv with `ani`): **n** next episode, **b** previous episode, **o** skip the opening/recap (+85 s when AniSkip
   knows none), **e** skip the ending (finishes the episode), **shift+→ / shift+←** ±85 s, **a** auto-skip on/off,
-  **shift+N** auto-next on/off, **shift+F** filler skip on/off, **c** subtitle settings. **Auto skip** and **Auto next**
+  **shift+N** auto-next on/off, **shift+F** filler skip on/off, **c** subtitle settings, **S** next source. **Auto skip** and **Auto next**
   are also buttons in the dock (right of the volume slider). Auto skip is a split button: its label toggles
   openings/endings, its **▾** opens a dropdown with both skip switches (the ▾ is lit while filler skip is on). A **?**
   button opens a Settings popover with all three switches and a cheat-sheet of all keys; **h** opens it too; the
@@ -192,6 +197,9 @@ window.
   `~/.local/state/ani-cli/mpv-subs.conf`.
 - Double-clicking the controls or a popover never toggles fullscreen (quick clicks on buttons used to); double-clicking
   the video still does.
+- **Source**: when there is more than one stream, a button left of `CC` lists them (the playing one ticked). Picking
+  one, or **S** for the next, switches at the same position, keeps pause, subtitles and audio, and goes back to the
+  previous source if the new one doesn't load.
 - `mpv-ui/mpv.conf` uses mpv's `high-quality` profile and opens at native video size.
 - Loaded with `--config-dir`, so `~/.config/mpv` is untouched; skip/resume/tracking keep working. `ANI_CLI_MPV_UI=0` turns it off.
 
@@ -199,7 +207,7 @@ window.
 `--search-json Q` · `--episodes-json ID` · `--history-json` · `--info-json TITLE` · `--mal-json TITLE [--fresh]` ·
 `--cine-json ID` · `--letterboxd-json [diary|watchlist]` · `--letterboxd-resolve SLUG` · `--mal-list-json [status]` ·
 `--mark ID -e EP [--upto] [--unmark] [--mal-id N]` · `--mal-rate ID SCORE` · `--mal-status ID STATUS` ·
-`--skip-filler [on|off]` · `--kill-player`. `ANI_CLI_STATUS_FILE=<file>` makes playback append its progress there
+`--skip-filler [on|off]` · `--kill-player` · `--card-json {title,poster,kind,rating,year}`. `ANI_CLI_STATUS_FILE=<file>` makes playback append its progress there
 ("finding a stream", "starting the player", "playing", "error: …").
 
 ## Config

@@ -23,6 +23,16 @@ mpv and fzf when they are missing (Homebrew on macOS; on Linux install `mpv` wit
 - From a clone: `./install.sh --link` builds with cargo and links `ani` to the clone (for working on it)
 - Remove: `~/.local/share/ani-cli-plus/install.sh --uninstall` (history and logins in `~/.local/state/ani-cli` stay)
 
+**Homebrew** (macOS / Linux):
+
+```sh
+brew install alt-plus-f4/tap/ani-cli-plus
+```
+
+Installs the release with mpv and fzf; `brew upgrade` updates it. The Raycast extension finds this `ani` by itself
+(`brew info ani-cli-plus` shows how to add the extension). New releases reach the tap with
+`packaging/homebrew/update-formula.sh vX.Y.Z <tap clone>`.
+
 **Windows**: download `ani-cli-plus-x86_64-pc-windows-msvc.zip` from the
 [latest release](https://github.com/alt-plus-f4/ani-cli-plus/releases/latest), unzip it somewhere (keep `ani.exe`,
 `ani.lua` and `mpv-ui` together), add that folder to your PATH and install mpv (`winget install mpv` or `scoop install mpv`).

@@ -1,6 +1,6 @@
 import { getPreferenceValues } from "@raycast/api";
 import { execFile, spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -190,8 +190,17 @@ function aniEnv(extra: Record<string, string> = {}) {
 }
 
 function bin(): string {
-  const p = preferences().aniPath?.trim() || "~/.local/bin/ani";
-  return p.startsWith("~") ? p.replace("~", homedir()) : p;
+  const set = preferences().aniPath?.trim();
+  const p = set || "~/.local/bin/ani";
+  const path = p.startsWith("~") ? p.replace("~", homedir()) : p;
+  // left at the default and not there: installed with Homebrew instead of install.sh
+  if (!set || set === "~/.local/bin/ani") {
+    if (!existsSync(path)) {
+      const brew = ["/opt/homebrew/bin/ani", "/usr/local/bin/ani"].find((b) => existsSync(b));
+      if (brew) return brew;
+    }
+  }
+  return path;
 }
 
 /** --provider has to come first: the --*-json modes run while the flags are still being read. */

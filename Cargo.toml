@@ -1,6 +1,6 @@
 [package]
 name = "ani-cli-plus"
-version = "6.4.1"
+version = "6.4.2"
 edition = "2021"
 description = "Anime, movies and series from the command line, with mpv, Raycast and tracking"
 license = "GPL-3.0-or-later"

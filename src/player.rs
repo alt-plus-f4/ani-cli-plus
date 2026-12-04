@@ -515,7 +515,9 @@ fn after_play(st: &Value) {
                     false
                 }
             };
-            if id.starts_with("mv-") && !logged && !cfg().letterboxd_user.is_empty() {
+            // the end of a movie or a show: ask for a rating (review.rs)
+            let asked = crate::review::finished(&id, &ep, &title, &s("mal_id"));
+            if id.starts_with("mv-") && !logged && !asked && !cfg().letterboxd_user.is_empty() {
                 let url = crate::letterboxd::info(&id).map(|v| util::vstr(&v["url"])).filter(|u| !u.is_empty()).unwrap_or_else(|| format!("https://letterboxd.com/imdb/{}/", id.trim_start_matches("mv-")));
                 crate::notify::notify_user(&format!("Finished {title}"), "Log it on Letterboxd", Some(&url));
             }

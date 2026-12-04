@@ -19,6 +19,7 @@ import {
   stars,
 } from "./lib";
 import { DownloadActions, PlayQualityActions, startPlayback } from "./options";
+import { RateAction } from "./review";
 import { SearchView } from "./search";
 
 export function CineItem({
@@ -213,6 +214,7 @@ export function CineActions({
         opts={{ quality }}
       />
       <ActionPanel.Section>
+        <RateAction target={{ id: r.id, title: r.title }} />
         {movie ? (
           <Action.OpenInBrowser
             title="Open on Letterboxd"

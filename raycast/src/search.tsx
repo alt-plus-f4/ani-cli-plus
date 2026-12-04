@@ -10,6 +10,7 @@ import {
 import { useLocalStorage, usePromise } from "@raycast/utils";
 import { ReactNode, useState } from "react";
 import { Card, useCardImage, useCards } from "./cards";
+import { RateAction } from "./review";
 import { EpisodeList } from "./episodes";
 import {
   Info,
@@ -67,6 +68,15 @@ function AnimeActions({
         title={r.title}
         opts={{ audio: pb.audio, quality: pb.quality }}
       />
+      <ActionPanel.Section>
+        <RateAction
+          target={{
+            id: r.id,
+            title: r.title,
+            mal: mal?.id ? String(mal.id) : undefined,
+          }}
+        />
+      </ActionPanel.Section>
       <MalStatusActions
         malId={mal?.id}
         title={r.title}

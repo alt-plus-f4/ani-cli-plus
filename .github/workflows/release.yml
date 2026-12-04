@@ -76,3 +76,33 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  # the Homebrew tap (alt-plus-f4/homebrew-tap) follows each release. HOMEBREW_TAP_KEY is the private half of a
+  # deploy key with write access to the tap only; without it this job just warns
+  tap:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: key
+        id: key
+        env:
+          KEY: ${{ secrets.HOMEBREW_TAP_KEY }}
+        run: |
+          if [ -n "$KEY" ]; then echo "ok=1" >> "$GITHUB_OUTPUT"; else echo "::warning::HOMEBREW_TAP_KEY is not set, the tap was not updated"; fi
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.ok == '1'
+        with:
+          repository: alt-plus-f4/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_KEY }}
+          path: tap
+      - name: update the formula
+        if: steps.key.outputs.ok == '1'
+        run: |
+          packaging/homebrew/update-formula.sh "$GITHUB_REF_NAME" tap
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/ani-cli-plus.rb
+          if git diff --cached --quiet; then echo "formula already up to date"; else git commit -m "ani-cli-plus ${GITHUB_REF_NAME#v}" && git push; fi

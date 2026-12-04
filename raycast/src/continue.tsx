@@ -10,6 +10,7 @@ import {
 import { usePromise } from "@raycast/utils";
 import { EpisodeList } from "./episodes";
 import { HistoryItem, MalInfo, aniJson, isCine, isMovie, mocha } from "./lib";
+import { RateAction } from "./review";
 import {
   PlayAsActions,
   PlayQualityActions,
@@ -176,6 +177,7 @@ export default function Command() {
                     onAction={() => fix(h, h.watched as string, true)}
                   />
                 ) : null}
+                <RateAction target={{ id: h.id, title: h.title }} />
                 {cine ? (
                   <PlayQualityActions
                     id={h.id}

@@ -144,25 +144,31 @@ pub fn open_url(url: &str) {
     let _ = r;
 }
 
-pub fn mal_login() -> ! {
+/// step 1 of signing in to MAL: the page to approve the app on (the PKCE verifier waits in the state folder)
+pub fn mal_login_url() -> Result<String, String> {
     let c = cfg();
     if c.mal_client_id.is_empty() {
-        die("Set ANI_CLI_MAL_CLIENT_ID first: create an app at https://myanimelist.net/apiconfig (type: other, redirect url: http://localhost/callback)");
+        return Err("Set ANI_CLI_MAL_CLIENT_ID first: create an app at https://myanimelist.net/apiconfig (type: other, redirect url: http://localhost/callback)".into());
     }
     let verifier = util::random_string(96, b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789");
     let state = util::random_string(12, b"abcdefghijklmnopqrstuvwxyz0123456789");
+    write_atomic(&c.hist_dir.join("mal.verifier"), &verifier);
     let mut url = format!("https://myanimelist.net/v1/oauth2/authorize?response_type=code&client_id={}&code_challenge={verifier}&code_challenge_method=plain&state={state}", c.mal_client_id);
     if !c.mal_redirect.is_empty() {
         url.push_str(&format!("&redirect_uri={}", c.mal_redirect));
     }
-    info("Opening MyAnimeList in your browser. Approve the app, then copy the address of the page you land on");
-    info("(it may show an error page, that is fine, the code is in the address bar).");
-    println!("{url}");
-    open_url(&url);
-    let input = prompt("Paste the full redirect URL (or just the code): ");
-    let code = if input.contains("code=") { util::after(&input, "code=").split(['&', '#']).next().unwrap_or("").to_string() } else { input };
+    Ok(url)
+}
+
+/// step 2: the address MAL sent you to (or just its code) -> signed in. Returns your MAL name
+pub fn mal_login_code(input: &str) -> Result<String, String> {
+    let c = cfg();
+    let vf = c.hist_dir.join("mal.verifier");
+    let verifier = util::read(&vf).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).ok_or("Open the MAL sign-in page first")?;
+    let input = input.trim();
+    let code = if input.contains("code=") { util::after(input, "code=").split(['&', '#']).next().unwrap_or("").to_string() } else { input.to_string() };
     if code.is_empty() {
-        die("No code given");
+        return Err("No code given".into());
     }
     let mut form = vec![("grant_type", "authorization_code"), ("code", code.as_str()), ("code_verifier", verifier.as_str())];
     if !c.mal_redirect.is_empty() {
@@ -170,12 +176,43 @@ pub fn mal_login() -> ! {
     }
     let r = token_request(&form);
     if !save_tokens(&r) {
-        die(&format!("Login failed: {}", vstr(alt(&[&r["message"], &r["error"], &r]))));
+        return Err(format!("MAL sign-in failed: {}", vstr(alt(&[&r["message"], &r["error"], &r]))));
     }
+    let _ = std::fs::remove_file(&vf);
     let me = http::get(&format!("{MAL_API}/users/@me")).header("Authorization", &mal_auth()).json();
-    let name = vstr(&me["name"]);
+    Ok(vstr(&me["name"]))
+}
+
+pub fn mal_login() -> ! {
+    let url = mal_login_url().unwrap_or_else(|e| die(&e));
+    info("Opening MyAnimeList in your browser. Approve the app, then copy the address of the page you land on");
+    info("(it may show an error page, that is fine, the code is in the address bar).");
+    println!("{url}");
+    open_url(&url);
+    let input = prompt("Paste the full redirect URL (or just the code): ");
+    let name = mal_login_code(&input).unwrap_or_else(|e| die(&e));
     info(&format!("Logged in to MyAnimeList{}. Set ANI_CLI_MAL_TRACK=1 to sync watched episodes.", if name.is_empty() { String::new() } else { format!(" as {name}") }));
     std::process::exit(0)
+}
+
+/// an AniList token pasted in (what --anilist-login asks for)
+pub fn anilist_token_set(tk: &str) -> Result<(), String> {
+    let tk = tk.trim();
+    if tk.is_empty() {
+        return Err("No token given".into());
+    }
+    write_atomic(&cfg().al_file, tk);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cfg().al_file, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// the page that shows a new AniList token for your client id
+pub fn anilist_login_url() -> Option<String> {
+    var("ANI_CLI_ANILIST_CLIENT_ID").map(|cid| format!("https://anilist.co/api/v2/oauth/authorize?client_id={cid}&response_type=token"))
 }
 
 /// episodes watched -> MAL. `force` for manual edits (may lower it), otherwise forward only
@@ -350,4 +387,55 @@ pub fn track_progress(mal: &str, ep: &str, title: &str) {
 
 pub fn clear_after_mark(mal: &str) {
     clear_mal_cache(mal);
+}
+
+// ----- reviews --------------------------------------------------------------------------------------------------
+
+/// your MAL entry of an anime by MAL id: (episodes the show has, your score). None without a MAL login
+pub fn mal_entry(mal: &str) -> Option<(i64, i64)> {
+    let t = mal_token()?;
+    let v = http::get(&format!("{MAL_API}/anime/{mal}?fields=num_episodes,my_list_status")).header("Authorization", &format!("Bearer {t}")).timeout(8.0).json();
+    v["id"].as_i64()?;
+    Some((v["num_episodes"].as_i64().unwrap_or(0), v["my_list_status"]["score"].as_i64().unwrap_or(0)))
+}
+
+/// a score (1-10, 0 = keep it) and notes on MAL, and on AniList when it is connected
+pub fn review_anime(mal: &str, score: u8, notes: &str) -> Result<String, String> {
+    if score > 10 {
+        return Err("the score must be 1-10".into());
+    }
+    let mut done = Vec::new();
+    if let Some(t) = mal_token() {
+        let s = score.to_string();
+        let mut form: Vec<(&str, &str)> = vec![("comments", notes)];
+        if score > 0 {
+            form.push(("score", &s));
+        }
+        let r = http::request("PATCH", &format!("{MAL_API}/anime/{mal}/my_list_status")).header("Authorization", &format!("Bearer {t}")).timeout(10.0).send_form(&form)?;
+        if r.json()["status"].is_null() {
+            return Err(format!("MAL did not take it: {}", r.body.chars().take(200).collect::<String>()));
+        }
+        clear_mal_cache(mal);
+        done.push("MAL");
+    }
+    if let (Some(tok), Ok(m)) = (anilist_token(), mal.parse::<i64>()) {
+        let auth = format!("Bearer {tok}");
+        let q = "query($m:Int){Media(idMal:$m,type:ANIME){id}}";
+        let am = http::request("POST", ANILIST_API).header("Authorization", &auth).timeout(10.0).send_json(&json!({ "query": q, "variables": { "m": m } })).map(|r| r.json()).unwrap_or(Value::Null);
+        if let Some(aid) = am["data"]["Media"]["id"].as_i64() {
+            let mq = "mutation($id:Int,$s:Int,$n:String){SaveMediaListEntry(mediaId:$id,scoreRaw:$s,notes:$n){id}}";
+            let mut vars = json!({ "id": aid, "n": notes });
+            if score > 0 {
+                vars["s"] = json!(score as i64 * 10);
+            }
+            let r = http::request("POST", ANILIST_API).header("Authorization", &auth).timeout(10.0).send_json(&json!({ "query": mq, "variables": vars }));
+            if r.map(|r| !r.json()["data"]["SaveMediaListEntry"]["id"].is_null()).unwrap_or(false) {
+                done.push("AniList");
+            }
+        }
+    }
+    if done.is_empty() {
+        return Err("not signed in to MAL or AniList (ani --mal-login)".into());
+    }
+    Ok(format!("Saved on {}", done.join(" and ")))
 }

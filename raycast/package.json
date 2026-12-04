@@ -65,6 +65,20 @@
       "mode": "view"
     },
     {
+      "name": "review",
+      "title": "Rate & Review",
+      "subtitle": "Ani",
+      "description": "Rate what you watched: movies on Letterboxd, anime on MyAnimeList / AniList. Opens by itself when a movie or show ends.",
+      "mode": "view"
+    },
+    {
+      "name": "setup",
+      "title": "Ani Setup",
+      "subtitle": "Ani",
+      "description": "Letterboxd, MyAnimeList and AniList keys and sign-ins in one place, and the rating prompt.",
+      "mode": "view"
+    },
+    {
       "name": "kill-player",
       "title": "Close Stuck Player",
       "subtitle": "Ani",

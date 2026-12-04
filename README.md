@@ -31,6 +31,7 @@ brew install alt-plus-f4/tap/ani-cli-plus
 
 Installs the release with mpv and fzf; `brew upgrade` updates it. The Raycast extension finds this `ani` by itself
 (`brew info ani-cli-plus` shows how to add the extension). New releases reach the tap with
+the release workflow (`HOMEBREW_TAP_KEY`: a deploy key with write access to the tap), or by hand with
 `packaging/homebrew/update-formula.sh vX.Y.Z <tap clone>`.
 
 **Windows**: download `ani-cli-plus-x86_64-pc-windows-msvc.zip` from the
@@ -75,12 +76,21 @@ ani -h                        # everything else
 - **AniSkip** built in (`--no-skip`, `ANI_CLI_SKIP_TYPES=op,ed`), **filler skip** (`--skip-filler on|off`, the ▾ next to
   Auto skip in mpv, ⌘⇧F in Raycast), **auto-next**, and **n / b** in mpv for the next / previous episode.
 - **Tracking**: MyAnimeList and AniList get your progress when an episode is finished.
+- **Rate when it ends**: after a movie, or the last episode of an anime or series, ani asks for a rating right away.
+  With the Raycast extension its **Rate & Review** form opens (movies: Letterboxd rating, like, review and spoilers,
+  saved to the diary entry of that watch; anime: MAL score and notes, AniList too when connected; series: IMDb, as
+  Letterboxd and MAL have no TV). Without Raycast on macOS a native list of ratings pops up; elsewhere a
+  notification opens the page. Anime you rated already are not asked again. `ANI_CLI_REVIEW=ask|notify|off`.
 - **New episodes**: `ani --notify` checks your history and sends a desktop notification; `ani --notify-install` runs it
   every hour (launchd on macOS, a systemd user timer on Linux, Task Scheduler on Windows).
 - **Fast**: search results (1 h), episode lists (10 min) and details are cached; history, searches and stream probes
   run in parallel. Cached commands answer in about 10 ms.
 
 ## One-time setup
+
+**In Raycast: Ani Setup** does all of this in one screen (keys, sign-ins, MAL syncing, the rating prompt); it saves
+to `~/.config/ani-cli/config` (mode 600), which the terminal reads too. A variable exported in your shell still wins
+over the file, and the screen says when one does.
 
 ### MyAnimeList
 1. Create an app at <https://myanimelist.net/apiconfig> (type *other*, redirect URL `http://localhost/callback`).
@@ -112,7 +122,8 @@ to your diary by themselves (a film already in your diary counts as a rewatch):
 
 ## Raycast extension (`raycast/`)
 **Search** (anime, movies and series, with a kind filter), **Search Movies & Series** (IMDb + Letterboxd ratings,
-seasons), **Continue Watching**, **My MAL List**, **My Letterboxd** and **Close Stuck Player**. Playback starts
+seasons), **Continue Watching**, **My MAL List**, **My Letterboxd**, **Rate & Review** (also ⌘⇧R on any result),
+**Ani Setup** and **Close Stuck Player**. Playback starts
 `ani --id …` detached, so mpv keeps running after Raycast closes, with the same history, resume, skip and tracking as
 the terminal. **Downloads**: ⌘⌥D downloads the movie or the selected episode, ⌘⌥⇧D opens *Download Several…* (from
 here to the last, the whole season, all episodes). They run on in the background after Raycast closes and a
@@ -217,7 +228,8 @@ window.
 `--search-json Q` · `--episodes-json ID` · `--history-json` · `--info-json TITLE` · `--mal-json TITLE [--fresh]` ·
 `--cine-json ID` · `--letterboxd-json [diary|watchlist]` · `--letterboxd-resolve SLUG` · `--mal-list-json [status]` ·
 `--mark ID -e EP [--upto] [--unmark] [--mal-id N]` · `--mal-rate ID SCORE` · `--mal-status ID STATUS` ·
-`--skip-filler [on|off]` · `--kill-player` · `--card-json {title,poster,kind,rating,year}`. `ANI_CLI_STATUS_FILE=<file>` makes playback append its progress there
+`--skip-filler [on|off]` · `--kill-player` · `--review-json` / `--review-set` · `--setup-json` / `--setup-set` ·
+`--mal-login-url` / `--mal-login-code` · `--anilist-token` · `--letterboxd-signin` (stdin) · `--sign-out SERVICE` · `--card-json {title,poster,kind,rating,year}`. `ANI_CLI_STATUS_FILE=<file>` makes playback append its progress there
 ("finding a stream", "starting the player", "playing", "error: …").
 
 ## Config

@@ -15,7 +15,9 @@ mod miruro;
 mod model;
 mod notify;
 mod player;
+mod review;
 mod search;
+mod setup;
 mod state;
 mod trackers;
 mod util;
@@ -88,6 +90,7 @@ Lists
   --letterboxd [diary|watchlist] your Letterboxd (ANI_CLI_LETTERBOXD_USER)
   --letterboxd-login             sign in with your Letterboxd API key: finished movies are logged
   --letterboxd-log ID [RATING]   log a movie (mv-tt…) on Letterboxd now
+  ANI_CLI_REVIEW=ask|notify|off  after a movie or the last episode: ask for a rating (Raycast form, dialog)
   -N, --nextep-countdown         when the next episode of <query> airs
 Accounts and setup
   --mal-login, --anilist-login   connect a tracker (ANI_CLI_MAL_TRACK=1 to sync)
@@ -97,7 +100,7 @@ Accounts and setup
   --doctor · --clear-cache · -D, --delete (history) · -l, --logview · -V, --version
 JSON (for Raycast and scripts)
   --search-json Q · --episodes-json ID · --history-json · --info-json T · --mal-json T [--fresh]
-  --cine-json ID · --card-json {{title,poster,kind,rating,year}} · --letterboxd-json [diary|watchlist] · --letterboxd-resolve SLUG · --mal-list-json [status]
+  --cine-json ID · --card-json {{title,poster,kind,rating,year}} · --review-json {{id,title,mal}} · --review-set {{id,title,mal,rating,text,like,spoilers}} · --letterboxd-json [diary|watchlist] · --letterboxd-resolve SLUG · --mal-list-json [status]
   --mark ID -e EP [--upto] [--unmark] [--mal-id N] · --mal-rate ID SCORE · --mal-status ID STATUS"
     );
     std::process::exit(0)
@@ -136,7 +139,7 @@ fn parse() -> Args {
             }
             "--id" => { a.id = Some(need(i, x)); a.source = "direct".into(); i += 1; }
             "--title" => { a.title = Some(need(i, x)); i += 1; }
-            "--search-json" | "--episodes-json" | "--mal-json" | "--info-json" | "--cine-json" | "--card-json" | "--letterboxd-resolve" | "--_after" | "--_preview" => {
+            "--search-json" | "--episodes-json" | "--mal-json" | "--info-json" | "--cine-json" | "--card-json" | "--review-json" | "--review-set" | "--setup-set" | "--sign-out" | "--letterboxd-resolve" | "--_after" | "--_preview" => {
                 let v = argv.get(i + 1).cloned().unwrap_or_default();
                 act(&mut a, x, vec![v]);
                 i += 1;
@@ -162,7 +165,7 @@ fn parse() -> Args {
                 if v.is_some() { i += 1; }
                 act(&mut a, x, vec![v.unwrap_or_default()]);
             }
-            "--history-json" | "--kill-player" | "--doctor" | "--clear-cache" | "-n" | "--notify" | "--notify-install" | "--notify-uninstall" | "--mal-login" | "--anilist-login" | "--letterboxd-login"
+            "--history-json" | "--setup-json" | "--mal-login-url" | "--mal-login-code" | "--anilist-token" | "--letterboxd-signin" | "--kill-player" | "--doctor" | "--clear-cache" | "-n" | "--notify" | "--notify-install" | "--notify-uninstall" | "--mal-login" | "--anilist-login" | "--letterboxd-login"
             | "-D" | "--delete" | "-l" | "--logview" | "-V" | "--version" | "-h" | "--help" | "-U" | "--update" => act(&mut a, x, vec![]),
             "--fresh" => a.fresh = true,
             "-M" | "--mal" => { a.source = "mal".into(); a.mal_status = "watching".into(); a.mal_sort = "updated".into(); }
@@ -226,6 +229,13 @@ fn run_action(a: &Args, name: &str, v: &[String]) -> ! {
         "--mal-json" => print_opt(trackers::mal_info(&arg())),
         "--cine-json" => print_json(&cine::info(&arg())),
         "--card-json" => print_json(&cards::card_json(&arg())),
+        "--review-json" => print_json(&review::info_json(&arg())),
+        "--setup-json" | "--setup-set" | "--mal-login-url" | "--mal-login-code" | "--anilist-token" | "--sign-out" => setup::run(name, &arg()),
+        "--letterboxd-signin" => lbapi::sign_in_stdin(),
+        "--review-set" => match review::set_json(&arg()) {
+            Ok(m) => print_json(&serde_json::json!({ "message": m })),
+            Err(e) => die(&e),
+        },
         "--mal-list-json" => print_json(&trackers::mal_list(&arg())),
         "--letterboxd-json" => print_json(&letterboxd::lists_json(&arg())),
         "--letterboxd-resolve" => match letterboxd::resolve(&arg()) {

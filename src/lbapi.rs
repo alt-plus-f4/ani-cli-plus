@@ -130,13 +130,44 @@ pub fn login() -> ! {
         cfg().letterboxd_user.clone()
     };
     let pass = read_secret(&format!("Letterboxd password for {user} (not stored): "));
-    match token_request(&[("grant_type", "password"), ("username", &user), ("password", &pass)]) {
-        Ok(v) => save(&v),
+    match sign_in(&user, &pass) {
+        Ok(name) => info(&format!("Signed in to Letterboxd as {name}. Finished movies are now logged to your diary.")),
         Err(e) => die(&format!("Letterboxd sign-in failed: {e}")),
     }
-    let me = call("GET", "/me", None).unwrap_or(Value::Null);
-    info(&format!("Signed in to Letterboxd{}. Finished movies are now logged to your diary.", me["member"]["username"].as_str().map(|u| format!(" as {u}")).unwrap_or_default()));
     std::process::exit(0)
+}
+
+/// username + password -> the token (the password is not kept). Returns your Letterboxd username
+pub fn sign_in(user: &str, pass: &str) -> Result<String, String> {
+    if !configured() {
+        return Err("the Letterboxd API key and secret are not set".into());
+    }
+    if user.is_empty() || pass.is_empty() {
+        return Err("username and password are needed".into());
+    }
+    let v = token_request(&[("grant_type", "password"), ("username", user), ("password", pass)])?;
+    save(&v);
+    let me = call("GET", "/me", None).unwrap_or(Value::Null);
+    Ok(me["member"]["username"].as_str().unwrap_or(user).to_string())
+}
+
+/// --letterboxd-signin: the setup screen's sign-in, the password on stdin (never in the arguments)
+pub fn sign_in_stdin() -> ! {
+    use std::io::BufRead;
+    let mut pass = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut pass);
+    match sign_in(&cfg().letterboxd_user, pass.trim_end_matches(['\n', '\r'])) {
+        Ok(name) => {
+            println!("{}", json!({ "username": name }));
+            std::process::exit(0)
+        }
+        Err(e) => die(&format!("Letterboxd sign-in failed: {e}")),
+    }
+}
+
+/// signs out: the saved token goes
+pub fn sign_out() {
+    let _ = std::fs::remove_file(token_file());
 }
 
 /// the film's Letterboxd id (the code in its boxd.it short link), remembered
@@ -168,6 +199,11 @@ fn today() -> String {
 /// logs movie `id` (mv-tt…) as watched today; a film already in your diary counts as a rewatch.
 /// `rating` out of 5 (0.5 steps), optional
 pub fn log(id: &str, rating: Option<f64>) -> Result<String, String> {
+    log_with(id, rating.map(|r| json!({ "rating": r })).unwrap_or_else(|| json!({})))
+}
+
+/// a new diary entry with `extra` (rating, like, review) on top
+fn log_with(id: &str, extra: Value) -> Result<String, String> {
     if !id.starts_with("mv-") {
         return Err("only movies can be logged".into());
     }
@@ -176,11 +212,43 @@ pub fn log(id: &str, rating: Option<f64>) -> Result<String, String> {
     let slug = util::after(&slug, "/film/").split('/').next().unwrap_or("").to_string();
     let rewatch = !slug.is_empty() && crate::letterboxd::diary().iter().any(|r| r[1] == slug);
     let mut body = json!({ "filmId": film, "diaryDetails": { "diaryDate": today(), "rewatch": rewatch }, "tags": [] });
-    if let Some(r) = rating {
-        body["rating"] = json!(r);
+    if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {
+        b.extend(e.clone());
     }
-    call("POST", "/log-entries", Some(&body))?;
+    let entry = call("POST", "/log-entries", Some(&body))?;
+    // remembered, so rating it right after (the review prompt) changes this entry instead of logging it twice
+    if let Some(e) = entry["id"].as_str() {
+        util::append(&cfg().c("letterboxd/entries"), &format!("{id}\t{e}\t{}", today()));
+    }
     // the public diary cache is out of date now
     let _ = std::fs::remove_file(cfg().c(&format!("letterboxd/diary-{}.tsv", cfg().letterboxd_user)));
     Ok(format!("Logged on Letterboxd{}", if rewatch { " (rewatch)" } else { "" }))
+}
+
+/// rates and reviews a movie: changes the diary entry logged today when the movie finished, else logs a new one.
+/// `rating` out of 5 (0.5 steps)
+pub fn review(id: &str, rating: Option<f64>, text: &str, like: bool, spoilers: bool) -> Result<String, String> {
+    let mut extra = json!({ "like": like });
+    if let Some(r) = rating {
+        extra["rating"] = json!(r);
+    }
+    if !text.trim().is_empty() {
+        extra["review"] = json!({ "text": text.trim(), "containsSpoilers": spoilers });
+    }
+    let day = today();
+    let entry = util::lines(&cfg().c("letterboxd/entries"))
+        .iter()
+        .rev()
+        .find_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (f.len() == 3 && f[0] == id && f[2] == day).then(|| f[1].to_string())
+        });
+    match entry {
+        Some(e) => {
+            call("PATCH", &format!("/log-entry/{e}"), Some(&extra))?;
+            let _ = std::fs::remove_file(cfg().c(&format!("letterboxd/diary-{}.tsv", cfg().letterboxd_user)));
+            Ok("Saved on Letterboxd".into())
+        }
+        None => log_with(id, extra),
+    }
 }

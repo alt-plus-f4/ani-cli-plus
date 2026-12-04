@@ -196,7 +196,9 @@ function bin(): string {
   // left at the default and not there: installed with Homebrew instead of install.sh
   if (!set || set === "~/.local/bin/ani") {
     if (!existsSync(path)) {
-      const brew = ["/opt/homebrew/bin/ani", "/usr/local/bin/ani"].find((b) => existsSync(b));
+      const brew = ["/opt/homebrew/bin/ani", "/usr/local/bin/ani"].find((b) =>
+        existsSync(b),
+      );
       if (brew) return brew;
     }
   }
@@ -209,10 +211,13 @@ function providerArgs(): string[] {
   return provider && provider !== "default" ? ["--provider", provider] : [];
 }
 
-/** Runs one of ani's --*-json modes and parses the result. */
-export function aniJson<T>(args: string[]): Promise<T> {
+/**
+ * Runs one of ani's --*-json modes and parses the result. `input` goes to its stdin (passwords and sign-in codes,
+ * which must not show up in the process list).
+ */
+export function aniJson<T>(args: string[], input?: string): Promise<T> {
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       bin(),
       [...providerArgs(), ...args],
       { env: aniEnv(), maxBuffer: 16 * 1024 * 1024, timeout: 60_000 },
@@ -228,6 +233,7 @@ export function aniJson<T>(args: string[]): Promise<T> {
         }
       },
     );
+    child.stdin?.end(input ? `${input}\n` : "");
   });
 }
 

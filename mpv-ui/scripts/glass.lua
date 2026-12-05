@@ -414,7 +414,7 @@ local function draw_sourcemenu()
         end
         cy = cy + row
     end
-    label("Keeps your place · S for the next one", x + 24 * u, cy + 14 * u, 12 * u, C.overlay, 0, 4, false)
+    label(#names > 1 and "Keeps your place · S for the next one" or "The only stream found for this one", x + 24 * u, cy + 14 * u, 12 * u, C.overlay, 0, 4, false)
 end
 
 -- ---------------------------------------------------------------- the popover
@@ -747,7 +747,7 @@ local function draw()
     -- right pill: volume · Auto skip ▾ · Auto next · ? · CC · speed · fullscreen
     local show_auto = as_on ~= nil and w > 1050 * u
     local srcs = mp.get_property_native("user-data/ani/sources")
-    local show_src = srcs and #srcs > 1
+    local show_src = srcs and #srcs > 0 -- always there, so it does not come and go between titles (one source: it lists that one)
     local pw, cw, sph = 64 * u, 22 * u, 26 * u
     local rw = 16 * u + 24 * u + 8 * u + 60 * u + 14 * u + (show_auto and (pw + cw + 6 * u + pw + 8 * u + step2) or 0) + (show_src and step2 or 0) + 3 * step2 + 8 * u
     local rx0 = w - g.x0 - rw
@@ -787,8 +787,8 @@ local function draw()
         shape(whole, bg(as_on, hot_main), nil, 0, 0, { math.floor(sx0) - 2, math.floor(cy - sph / 2) - 2, math.floor(sx0 + pw), math.ceil(cy + sph / 2) + 2 })
         shape(whole, bg(sf_on or menu_open, hot_menu), nil, 0, 0, { math.floor(sx0 + pw), math.floor(cy - sph / 2) - 2, math.ceil(sx0 + pw + cw) + 2, math.ceil(cy + sph / 2) + 2 })
         shape(rrect(sx0 + pw - 0.5 * u, cy - sph / 2 + 5 * u, 1 * u, sph - 10 * u, 0.5 * u), { C.crust, (as_on or sf_on) and 120 or 200 })
-        add_hit("auto_skip", "rect", sx0, cy - sph / 2, pw, sph)
-        add_hit("skip_menu", "rect", sx0 + pw, cy - sph / 2, cw, sph)
+        add_hit("auto_skip", "rect", sx0, cy - 19 * u, pw, 38 * u)
+        add_hit("skip_menu", "rect", sx0 + pw, cy - 19 * u, cw, 38 * u)
         label("Auto skip", sx0 + pw / 2, cy, 11.5 * u, as_on and C.crust or (hot_main and "ffffff" or C.sub), 0, 5, false)
         local vx0, vc = sx0 + pw + cw / 2 - 0.5 * u, (sf_on or menu_open) and C.crust or (hot_menu and "ffffff" or C.sub)
         local dyc = menu_open and -1 or 1 -- the chevron points up while the dropdown is open
@@ -798,7 +798,7 @@ local function draw()
         if hot_menu then tooltip(sx0 + pw + cw / 2, "Skip filler episodes: " .. (sf_on and "on" or "off") .. " · more options") end
         local ax = sx0 + pw + cw + 6 * u
         local hot = hover == "auto_next"
-        add_hit("auto_next", "rect", ax, cy - sph / 2, pw, sph)
+        add_hit("auto_next", "rect", ax, cy - 19 * u, pw, 38 * u) -- as tall as the round buttons' hit areas, not just the pill
         shape(rrect(ax, cy - sph / 2, pw, sph, sph / 2), bg(an_on, hot))
         label("Auto next", ax + pw / 2, cy, 11.5 * u, an_on and C.crust or (hot and "ffffff" or C.sub), 0, 5, false)
         if hot then tooltip(ax + pw / 2, "Play the next episode automatically: " .. (an_on and "on" or "off")) end
@@ -993,7 +993,9 @@ local function tick()
     if (not w or w == 0) and opts.dump ~= "" then w, h = 1280, 720 end -- offscreen check without a window
     if not w or w == 0 then return end
     sync_ranges()
+    local was = hover
     hover = inside and find_hit(mx, my) or nil
+    if hover ~= was then mp.set_property_native("user-data/glass/hover", hover or "") end -- for testing the hit areas over IPC
     if dragging == "bar" then set_bar(mx) elseif dragging == "vol" then set_vol(mx) end
     update_binding()
     local now = mp.get_time()

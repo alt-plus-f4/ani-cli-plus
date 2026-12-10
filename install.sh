@@ -96,11 +96,9 @@ if [ "$deps" = 1 ]; then
     fi
     if [ "$os" = Darwin ] && have brew; then
         for d in fzf terminal-notifier; do have "$d" || brew install "$d" >/dev/null 2>&1 || true; done
-        # auto sync (subtitles timed to the audio) runs alass
-        have alass-cli || have alass || { say "Installing alass with Homebrew"; brew install alass >/dev/null 2>&1 || warn "brew install alass failed: subtitle auto sync needs it"; }
     else
         have fzf || warn "fzf is missing (optional, for the pickers): install it with your package manager"
-        have alass-cli || have alass || warn "alass is missing (for subtitle auto sync): cargo install alass-cli, or your package manager"
+        have ffmpeg || warn "ffmpeg is missing (for subtitle auto sync on streamed playlists): install it with your package manager"
     fi
 fi
 

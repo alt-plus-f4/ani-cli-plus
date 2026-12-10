@@ -240,28 +240,46 @@ if opts.load ~= "" then
             nl = "Dutch", pl = "Polish", ro = "Romanian", el = "Greek", sr = "Serbian", hr = "Croatian", id = "Indonesian",
             vi = "Vietnamese", th = "Thai", he = "Hebrew", fa = "Persian", hi = "Hindi", ms = "Malay", tl = "Filipino",
             cs = "Czech", hu = "Hungarian", sv = "Swedish", da = "Danish", fi = "Finnish", no = "Norwegian", uk = "Ukrainian" }
+        -- the versions ani-cli fetched; the first few are added, the rest wait for "Load more" in the menu
         local function add_subs()
-            local have = {}
+            local have, selected = {}, false
             for _, t in ipairs(mp.get_property_native("track-list") or {}) do
                 if t.type == "sub" and t["external-filename"] then have[t["external-filename"]] = true end
+                if t.type == "sub" and t.selected then selected = true end
             end
             local want = sub_lang or (sub_files[1] and sub_files[1].lang)
+            local waiting = 0
             for _, s in ipairs(sub_files) do
-                if not have[s.path] then
-                    local on = not subs_off and s.lang == want
-                    mp.commandv("sub-add", s.path, on and "select" or "auto", lang_names[s.lang] or s.lang:upper(), s.lang)
+                if not s.shown then waiting = waiting + 1
+                elseif not have[s.path] then
+                    -- one version comes on (the first of the language), the others are there to pick
+                    local on = not subs_off and not selected and s.lang == want
+                    if on then selected = true end
+                    local title = lang_names[s.lang] or s.lang:upper()
+                    if s.title ~= "" then title = title .. " · " .. s.title end
+                    mp.commandv("sub-add", s.path, on and "select" or "auto", title, s.lang)
                 end
             end
+            mp.set_property_native("user-data/ani/subs_more", waiting)
         end
         local function parse_subs(text)
             local l = {}
             for line in text:gmatch("[^\n]+") do
-                local p, lang = line:match("^(.-)\t(%S+)$")
-                if not p then p, lang = line, "en" end -- a plain path: the old one-file format
-                if p ~= "" then l[#l + 1] = { path = p, lang = lang } end
+                local f = {}
+                for x in (line .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = x end
+                -- "path<TAB>lang<TAB>title<TAB>shown"; older lists have "path<TAB>lang" or only the path
+                if f[1] ~= "" then l[#l + 1] = { path = f[1], lang = f[2] or "en", title = f[3] or "", shown = f[4] ~= "0" } end
             end
             return l
         end
+        -- "Load more" in the subtitle menu: the next three versions
+        mp.register_script_message("ani-more-subs", function()
+            local n = 0
+            for _, s in ipairs(sub_files) do
+                if not s.shown and n < 3 then s.shown, n = true, n + 1 end
+            end
+            if n > 0 then add_subs() end
+        end)
         local names = {}
         for i, sv in ipairs(srcs) do names[i] = ((sv.note or "") ~= "" and sv.note or ("Source " .. i)):gsub("^miruro: ", "") end
         mp.set_property_native("user-data/ani/sources", names)

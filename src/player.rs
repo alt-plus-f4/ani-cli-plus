@@ -192,21 +192,33 @@ fn try_stream(c: &mut Ctx, ep: &str) -> Result<(Stream, String), String> {
 /// how many candidates of one language are tried at once (the first in order that is a real file wins)
 const SUB_TRIES: usize = 4;
 
-/// one subtitle per wanted language (ANI_CLI_SUB_LANGS, in that order): of each language's candidates the first
-/// that answers with a real subtitle file. Every download runs at once. (lang, body)
+/// English versions kept (the menu shows SUB_SHOWN of them, "Load more" the rest) and candidates asked at once for them
+const SUB_VERSIONS: usize = 12;
+const SUB_SHOWN: usize = 3;
+const SUB_FIRST: usize = 16;
+
+/// the subtitles: of the first wanted language (ANI_CLI_SUB_LANGS, "en" by default) every distinct version that
+/// answers with a real subtitle file, up to SUB_VERSIONS, in the candidates' order; of any other language the first.
+/// Every download runs at once. (lang, body)
 fn pick_subs(cands: &[SubCand], referer: &str) -> Vec<(String, String)> {
     let langs = &cfg().sub_langs;
     // each language's candidates, in order
     let by_lang: Vec<Vec<&SubCand>> = langs.iter().map(|l| cands.iter().filter(|c| !c.url.is_empty() && c.lang2() == *l).collect()).collect();
-    let mut out: Vec<(String, String)> = Vec::new();
-    // rounds: the next SUB_TRIES of every language that has none yet (a dead host must not cost a language its subtitles)
+    let quota = |k: usize| if k == 0 { SUB_VERSIONS } else { 1 };
+    let mut got_by: Vec<Vec<String>> = vec![Vec::new(); langs.len()];
+    let mut asked = vec![0usize; langs.len()];
+    // rounds: the first language's first SUB_FIRST and the others' first SUB_TRIES, then the next SUB_TRIES of every
+    // language that has none yet (a dead host must not cost a language its subtitles)
     for round in 0..3 {
-        let list: Vec<(usize, &SubCand)> = by_lang
-            .iter()
-            .enumerate()
-            .filter(|(k, _)| !out.iter().any(|(l, _)| *l == langs[*k]))
-            .flat_map(|(k, v)| v.iter().skip(round * SUB_TRIES).take(SUB_TRIES).map(move |c| (k, *c)))
-            .collect();
+        let mut list: Vec<(usize, &SubCand)> = Vec::new();
+        for (k, v) in by_lang.iter().enumerate() {
+            if got_by[k].len() >= quota(k) || (round > 0 && !got_by[k].is_empty()) {
+                continue;
+            }
+            let n = if k == 0 && round == 0 { SUB_FIRST } else { SUB_TRIES };
+            list.extend(v.iter().skip(asked[k]).take(n).map(|c| (k, *c)));
+            asked[k] += n;
+        }
         if list.is_empty() {
             break;
         }
@@ -223,24 +235,50 @@ fn pick_subs(cands: &[SubCand], referer: &str) -> Vec<(String, String)> {
             h.into_iter().map(|x| x.join().ok().flatten()).collect()
         });
         for ((k, _), body) in list.iter().zip(got) {
-            if let Some(b) = body.filter(|_| !out.iter().any(|(l, _)| *l == langs[*k])) {
-                out.push((langs[*k].clone(), b));
+            let Some(b) = body else { continue };
+            // the same timings are the same version, whatever the host
+            if got_by[*k].len() < quota(*k) && !got_by[*k].iter().any(|x| sub_timing(x) == sub_timing(&b)) {
+                got_by[*k].push(b);
             }
         }
     }
-    out.sort_by_key(|(l, _)| langs.iter().position(|x| x == l));
-    out
+    langs.iter().zip(got_by).flat_map(|(l, v)| v.into_iter().map(move |b| (l.clone(), b))).collect()
+}
+
+/// a subtitle file's timing: its first 40 start times
+fn sub_timing(body: &str) -> String {
+    body.lines().filter(|l| l.contains("-->")).take(40).map(|l| l.split("-->").next().unwrap_or("").trim().replace('.', ",")).collect::<Vec<_>>().join(" ")
+}
+
+/// subtitles for the deaf and hard of hearing: a fair share of its lines are sounds ("[door slams]", "(SIGHS)")
+fn sub_sdh(body: &str) -> bool {
+    let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains("-->") && l.parse::<u32>().is_err()).collect();
+    let sounds = lines.iter().filter(|l| (l.starts_with('[') && l.ends_with(']')) || (l.starts_with('(') && l.ends_with(')'))).count();
+    lines.len() >= 20 && sounds * 25 >= lines.len()
 }
 
 /// fetches the subtitles (pick_subs) next to `load`. The player adds them as soon as `<load>.sub` lists them, one
-/// "path<TAB>lang" a line, the first shown at start (an empty file means none)
+/// "path<TAB>lang<TAB>title<TAB>shown" a line (shown 0: added only on "Load more"), the first shown at start (an
+/// empty file means none)
 fn fetch_subs(load: &Path, cands: &[SubCand], referer: &str) {
     let mut lines = Vec::new();
-    for (l, body) in pick_subs(cands, referer) {
+    let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, (l, body)) in pick_subs(cands, referer).into_iter().enumerate() {
+        let n = {
+            let c = count.entry(l.clone()).or_default();
+            *c += 1;
+            *c
+        };
         let mut p = load.as_os_str().to_owned();
-        p.push(format!(".{l}.{}", sub_ext(&body)));
+        p.push(format!(".{i}.{l}.{}", sub_ext(&body)));
+        let title = match (n, sub_sdh(&body)) {
+            (1, false) => String::new(),
+            (1, true) => "SDH".into(),
+            (n, false) => format!("Version {n}"),
+            (n, true) => format!("Version {n} SDH"),
+        };
         if std::fs::write(&p, &body).is_ok() {
-            lines.push(format!("{}\t{l}", PathBuf::from(p).to_string_lossy()));
+            lines.push(format!("{}\t{l}\t{title}\t{}", PathBuf::from(p).to_string_lossy(), u8::from(n <= SUB_SHOWN)));
         }
     }
     write_atomic(&with_ext(load, ".sub"), &lines.join("\n"));
@@ -263,6 +301,9 @@ fn script_args(app: &Path, opts: &str) -> Vec<String> {
         a.push(format!("--config-dir={}", app.join("mpv-ui").display()));
     }
     a.push(format!("--script={}", app.join("ani.lua").display()));
+    // the wanted subtitle languages: mpv picks a built-in track in the first (timed to that very file), and the
+    // subtitle menu lists only these
+    a.push(format!("--slang={}", cfg().sub_langs.join(",")));
     a.push(format!("--script-opts={opts}"));
     a
 }
@@ -308,6 +349,7 @@ pub fn play_episode(c: &mut Ctx, ep: &str, wait: bool) {
     }
     let run = cfg().c("run");
     let _ = std::fs::create_dir_all(&run);
+    sweep_run(&run);
     let tag = format!("{}.{}", std::process::id(), ep.replace(['/', '\\'], "_"));
     let report = run.join(format!("{tag}.pos"));
     let early = mpv && var("ANI_CLI_EARLY_PLAYER").as_deref() != Some("0") && app.as_ref().map(|a| a.join("ani.lua").is_file()).unwrap_or(false);
@@ -331,17 +373,20 @@ pub fn play_episode(c: &mut Ctx, ep: &str, wait: bool) {
     }
 
     let (s, mut link) = get_stream(c, ep);
+    let mut opts = s.opts.clone();
     let start_s = start.map(|x| x.to_string()).unwrap_or_default();
     // mpv plays the cut-down master (only the renditions it will use: far fewer requests before the first frame)
     if mpv && !s.hls.is_empty() && s.links.first().is_some_and(|l| l.1 == link) {
         let p = load.as_ref().map(|lf| with_ext(lf, ".m3u8")).unwrap_or_else(|| run.join(format!("{tag}.m3u8")));
         if std::fs::write(&p, &s.hls).is_ok() {
             link = p.to_string_lossy().to_string();
+            // a local file to mpv, so its network cache would stay off: 1 s read ahead, and every hiccup a stall
+            opts = [opts.as_str(), "cache=yes"].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join("|");
         }
     }
 
     if let Some(lf) = &load {
-        let mut body = format!("link={link}\nreferrer={}\nhdr={}\naudio={}\nstart={start_s}\nua={}\nopts={}\nnote={}\n", s.referer, s.hdr, s.audio, s.ua, s.opts, s.note);
+        let mut body = format!("link={link}\nreferrer={}\nhdr={}\naudio={}\nstart={start_s}\nua={}\nopts={}\nnote={}\n", s.referer, s.hdr, s.audio, s.ua, opts, s.note);
         // the player falls back to these, in order, when the stream fails to open or stalls
         for a in &s.alts {
             body.push_str(&a.line());
@@ -396,7 +441,7 @@ pub fn play_episode(c: &mut Ctx, ep: &str, wait: bool) {
             if !s.ua.is_empty() {
                 a.push(format!("--user-agent={}", s.ua));
             }
-            a.extend(s.opts.split('|').filter(|o| !o.is_empty()).map(|o| format!("--{o}")));
+            a.extend(opts.split('|').filter(|o| !o.is_empty()).map(|o| format!("--{o}")));
             if let Some(app) = app.as_ref().filter(|a| a.join("ani.lua").is_file()) {
                 a.extend(script_args(app, &format!("ani-skip={skip},ani-report={},ani-state={}", report.display(), cfg().auto_state.display())));
                 has_report = true;
@@ -903,4 +948,17 @@ pub fn kill_player() -> Value {
         }
     }
     json!({ "closed": pids.len() })
+}
+
+/// files of plays that never got to clean up (ani killed, a crash, the Mac shut down): gone after two days; a play
+/// still going touches its .pos file, so nothing in use is that old
+fn sweep_run(run: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(run) else { return };
+    let old = std::time::Duration::from_secs(2 * 86400);
+    for e in rd.flatten() {
+        let stale = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > old);
+        if stale {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }

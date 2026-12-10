@@ -2,9 +2,9 @@
 --   * frosted panel: vertical gradient, lit rim, soft shadow; timeline with knob, times, hover tooltip, AniSkip marks
 --   * -10s / play / +10s, volume, subtitle settings popover, speed, fullscreen
 --   * traffic lights + a top bar like design A (show, episode title, meta); everything fades in on mouse move, out when idle
---   * menus styled like cinejoy's (Mantle panels, 40 px rows, a green check): Subtitles, Subtitle style, Source, Settings,
+--   * menus styled like cinejoy's (Mantle panels, 40 px rows, a green check): Subtitles (one panel), Source, Settings,
 --     Keyboard shortcuts, the Auto skip dropdown; subtitle settings persist in ~/.local/state/ani-cli/mpv-subs.conf
---   * auto sync to audio: ffmpeg + alass line the subtitle track up with the speech (start_sync)
+--   * auto sync to audio: the subtitle track is lined up with the speech ffmpeg hears (start_sync)
 -- ASS cannot blur what is behind it, so the glass is a frosted gradient, a lit rim and a shadow, not a real backdrop blur.
 -- Clicks are captured only over the panel, so the window can still be dragged anywhere else.
 
@@ -315,30 +315,49 @@ end
 -- ---------------------------------------------------------------- subtitle helpers
 local LANG = { en = "English", ja = "Japanese", jp = "Japanese", es = "Spanish", fr = "French", de = "German", pt = "Portuguese",
     it = "Italian", ru = "Russian", ar = "Arabic", zh = "Chinese", ko = "Korean", id = "Indonesian", tr = "Turkish", bg = "Bulgarian" }
+-- two-letter codes of the three-letter ones films use
+local LANG3 = { eng = "en", spa = "es", por = "pt", fre = "fr", fra = "fr", ger = "de", deu = "de", ita = "it", rus = "ru",
+    jpn = "ja", kor = "ko", chi = "zh", zho = "zh", ara = "ar", tur = "tr", hin = "hi", pol = "pl", dut = "nl", nld = "nl",
+    bul = "bg", swe = "sv", dan = "da", nor = "no", fin = "fi", ces = "cs", cze = "cs", hun = "hu", ron = "ro", rum = "ro",
+    gre = "el", ell = "el", heb = "he", tha = "th", vie = "vi", ind = "id", ukr = "uk" }
+local function lang2(l)
+    l = (l or ""):lower():match("^[a-z]+") or ""
+    return LANG3[l] or l:sub(1, 2)
+end
+-- the subtitle tracks to offer: the wanted languages only (ani-cli passes ANI_CLI_SUB_LANGS as --slang), and tracks
+-- that say no language
+local function wanted_sub(t)
+    local want = mp.get_property_native("slang") or {}
+    if #want == 0 or not t.lang then return true end
+    for _, l in ipairs(want) do if lang2(l) == lang2(t.lang) then return true end end
+    return t.selected
+end
 local function sub_tracks()
     local out = {}
     for _, t in ipairs(mp.get_property_native("track-list") or {}) do
-        if t.type == "sub" then
+        if t.type == "sub" and wanted_sub(t) then
             local name = t.title
             if t.lang then
-                local base = LANG[t.lang:sub(1, 2):lower()] or t.lang
-                name = (name and name ~= base and name:lower() ~= t.lang:lower()) and (base .. " · " .. name) or base
+                local base = LANG[lang2(t.lang)] or t.lang
+                if name and name:sub(1, #base) == base then -- ani-cli's own: "English · Version 2"
+                elseif name and name ~= base and name:lower() ~= t.lang:lower() then name = base .. " · " .. name
+                else name = base end
             end
             -- the menu's chip (language code) and tag (what kind of track it is)
             local tl = (t.title or ""):lower()
             local tag = t.forced and "forced" or ((tl:find("sdh") or tl:find("hearing") or tl:find("%f[%a]cc%f[%A]")) and "SDH")
                 or (not t.external and "built in") or ""
+            -- the tag says it already
+            if name and tag == "SDH" then name = name:gsub("%s*%(?SDH%)?$", ""):gsub("%s*·%s*$", "") end
             out[#out + 1] = { id = t.id, name = name or ("Track " .. t.id), selected = t.selected,
-                code = t.lang and t.lang:sub(1, 3):upper() or "—", tag = tag }
+                code = t.lang and lang2(t.lang):upper() or "—", tag = tag }
         end
     end
     return out
 end
 
 -- ---------------------------------------------------------------- auto sync to audio
--- alass (github.com/kaegi/alass) lines a subtitle up with the speech it hears. Five minutes of audio from where you are
--- is enough: ffmpeg fetches that stretch (with the stream's own headers), alass finds the one offset that fits it best
--- (--no-split) and that becomes sub-delay. It runs once per subtitle track; without alass the switch says how to get it
+-- once per subtitle track the timing is matched to the speech in the audio (start_sync); the shift becomes sub-delay
 local function find_bin(names)
     local dirs = {}
     for d in (os.getenv("PATH") or ""):gmatch("[^:]+") do dirs[#dirs + 1] = d end
@@ -363,25 +382,38 @@ local function secs(t)
     if not mm then return nil end
     return tonumber(hh) * 3600 + tonumber(mm) * 60 + (tonumber((ss:gsub(",", "."))) or 0)
 end
--- start and end of every line of an SRT / WebVTT / ASS file, in order
+-- every line of an SRT / WebVTT / ASS file: { start, end, text }, in order
 local function cues(text)
     local out = {}
-    for a, b in (text or ""):gmatch("([%d:]+[,%.]%d+)%s*%-%->%s*([%d:]+[,%.]%d+)") do
+    text = (text or ""):gsub("\r", "")
+    for a, b, body in (text .. "\n\n"):gmatch("([%d:]+[,%.]%d+)%s*%-%->%s*([%d:]+[,%.]%d+)[^\n]*\n(.-)\n\n") do
         local s, e = secs(a), secs(b)
-        if s and e then out[#out + 1] = { s, e } end
+        if s and e then out[#out + 1] = { s, e, body } end
     end
     if #out == 0 then
-        for a, b in (text or ""):gmatch("\nDialogue:%s*[^,]*,([%d:%.]+),([%d:%.]+),") do
+        for a, b, body in text:gmatch("\nDialogue:%s*[^,]*,([%d:%.]+),([%d:%.]+),[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,([^\n]*)") do
             local s, e = secs(a), secs(b)
-            if s and e then out[#out + 1] = { s, e } end
+            if s and e then out[#out + 1] = { s, e, (body:gsub("\\[Nn]", "\n")) } end
         end
     end
     table.sort(out, function(p, q) return p[1] < q[1] end)
     return out
 end
-local function srt_time(t)
-    local ms = math.floor(math.max(0, t) * 1000 + 0.5)
-    return string.format("%02d:%02d:%02d,%03d", math.floor(ms / 3600000), math.floor(ms / 60000) % 60, math.floor(ms / 1000) % 60, ms % 1000)
+-- the lines that stand for someone speaking: no music, sound labels ([door slams]), credits or empty lines, and each
+-- time once (caption files often have one cue per row of text)
+local function spoken(list)
+    local out = {}
+    for _, c in ipairs(list) do
+        local len = c[2] - c[1]
+        local t = (c[3] or ""):gsub("{[^}]*}", ""):gsub("<[^>]*>", ""):gsub("&%a+;", " ")
+        local words = t:gsub("%b[]", ""):gsub("%b()", ""):gsub("[%s%p]", "")
+        local prev = out[#out]
+        if len >= 0.3 and len <= 12 and words ~= "" and not t:find("♪") and not t:lower():find("www%.") and not t:lower():find("http")
+            and not (prev and math.abs(prev[1] - c[1]) < 0.01 and math.abs(prev[2] - c[2]) < 0.01) then
+            out[#out + 1] = { c[1], c[2] }
+        end
+    end
+    return out
 end
 local function sel_track(kind)
     for _, t in ipairs(mp.get_property_native("track-list") or {}) do
@@ -393,6 +425,203 @@ local function forget_auto_delay()
     if sync.delay and math.abs((mp.get_property_number("sub-delay") or 0) - sync.delay) < 0.05 then mp.set_property_number("sub-delay", 0) end
     sync.delay = nil
 end
+-- the parts of a local HLS master (ani writes a trimmed copy of the stream's): audio and subtitle renditions with
+-- their language, name and url, and the video variant's url
+local function hls_parts(path)
+    local parts, text = { audio = {}, subs = {} }, read_file(path)
+    if not text then return nil end
+    local next_is_video = false
+    for line in text:gmatch("[^\r\n]+") do
+        if line:find("^#EXT%-X%-MEDIA:") then
+            local kind, uri = line:match('TYPE=([%u%-]+)'), line:match('URI="([^"]+)"')
+            local r = { lang = line:match('LANGUAGE="([^"]*)"') or "", name = line:match('NAME="([^"]*)"') or "", uri = uri }
+            if uri and kind == "AUDIO" then parts.audio[#parts.audio + 1] = r
+            elseif uri and kind == "SUBTITLES" then parts.subs[#parts.subs + 1] = r end
+        elseif line:find("^#EXT%-X%-STREAM%-INF") then next_is_video = true
+        elseif next_is_video and not line:find("^#") then parts.video, next_is_video = parts.video or line, false end
+    end
+    return parts
+end
+-- the rendition that is this mpv track: same name (mpv's title), else same language, else the first
+local function rendition(list, t)
+    for _, r in ipairs(list) do if t and t.title and r.name == t.title then return r.uri end end
+    for _, r in ipairs(list) do if t and t.lang and r.lang:sub(1, 2):lower() == t.lang:sub(1, 2):lower() then return r.uri end end
+    return list[1] and list[1].uri
+end
+-- auto sync, the way cinejoy does it: where people speak in the audio against where the subtitles say they do.
+-- ffmpeg fetches 3 minutes of the speech band (300-3000 Hz) at 4 kHz; its loudness every 0.1 s, less the 20 s
+-- around it (music beds, loud scenes), is the speech signal. Each shift of the subtitles from -90 s to +90 s scores
+-- the mean signal under their lines; the best one wins once it scores 1.8 times the next best (2 s or more away).
+-- Until it does the next 3 minutes are added to the score, up to four times; then 1.5 times will do, or it stays
+local SYNC_SPAN, SYNC_RANGE, SYNC_ROUNDS = 180, 900, 4 -- seconds a round, frames each way (0.1 s), rounds
+-- a single file (a remux) has the video in the way: each second of its audio costs the whole stream's bytes
+-- loudness minus its running mean (±10 s): speech stands out from music and noise at any level
+local function detrend(env)
+    local n, pre, sig = #env, { [0] = 0 }, {}
+    for i = 1, n do pre[i] = pre[i - 1] + env[i] end
+    for i = 1, n do
+        local a, b = math.max(0, i - 101), math.min(n, i + 100)
+        sig[i] = env[i] - (pre[b] - pre[a]) / (b - a)
+    end
+    return sig
+end
+local function speech_signal(path)
+    local s = read_file(path)
+    if not s then return nil end
+    local n, byte, env = math.floor(#s / 800), string.byte, {}
+    for i = 0, n - 1 do
+        local sum, base = 0, i * 800
+        for j = 0, 99 do -- every 4th of the frame's 400 samples is enough for a loudness
+            local lo, hi = byte(s, base + j * 8 + 1, base + j * 8 + 2)
+            local v = lo + hi * 256
+            if v >= 32768 then v = v - 65536 end
+            sum = sum + v * v
+        end
+        env[i + 1] = math.log(1 + sum / 100)
+    end
+    return detrend(env)
+end
+-- adds one stretch of audio (starting at from seconds) to the scores of every shift
+local function score_round(acc, sig, from, lines)
+    local f0, n = math.floor(from * 10 + 0.5), #sig
+    for _, c in ipairs(lines) do
+        local k0, k1 = math.floor(c[1] * 10 + 0.5), math.floor(c[2] * 10 + 0.5) - 1
+        if k1 + SYNC_RANGE >= f0 and k0 - SYNC_RANGE < f0 + n then
+            for o = -SYNC_RANGE, SYNC_RANGE do
+                local lo, hi = math.max(k0, f0 - o), math.min(k1, f0 + n - 1 - o)
+                if lo <= hi then
+                    local sum = 0
+                    for k = lo, hi do sum = sum + sig[k + o - f0 + 1] end
+                    acc.sum[o] = (acc.sum[o] or 0) + sum
+                    acc.cnt[o] = (acc.cnt[o] or 0) + hi - lo + 1
+                end
+            end
+        end
+    end
+end
+-- the best shift (frames), its score and how far it stands out from the best one 2 s or more away
+local function best_shift(acc)
+    local score = {}
+    for o = -SYNC_RANGE, SYNC_RANGE do
+        if (acc.cnt[o] or 0) >= 100 then score[o] = acc.sum[o] / acc.cnt[o] end -- 10 s of lines at least
+    end
+    local best
+    for o, v in pairs(score) do if not best or v > score[best] then best = o end end
+    if not best then return nil end
+    local second = -math.huge
+    for o, v in pairs(score) do if math.abs(o - best) > 20 and v > second then second = v end end
+    return best, score[best], score[best] / math.max(second, 0.01)
+end
+
+-- the stream's own request headers, for a web url fetched outside mpv
+local function web_headers()
+    local ua, ref = mp.get_property("user-agent") or "", mp.get_property("referrer") or ""
+    return ua, ref, mp.get_property_native("http-header-fields") or {}
+end
+local function url_join(base, u)
+    if u:find("^%a+://") then return u end
+    if u:sub(1, 1) == "/" then return (base:match("^(%a+://[^/]+)") or "") .. u end
+    return (base:gsub("[?#].*$", ""):gsub("[^/]*$", "")) .. u
+end
+-- ffmpeg's -ss in an HLS stream starts at the beginning of the segment the time falls in and does not trim, yet
+-- counts the first sample as the time asked for: up to a segment (10 s) off. So the stretch starts on a segment:
+-- cb(at, real) with at the time to ask ffmpeg for and real where the audio it returns starts
+local function hls_align(url, x, cb, depth)
+    if not url:find("^https?://") or not url:find("%.m3u8") or not find_bin({ "curl" }) then return cb(x, x) end
+    local ua, ref, hdr = web_headers()
+    local args = { find_bin({ "curl" }), "-sL", "--max-time", "10" }
+    if ua ~= "" then args[#args + 1] = "-A"; args[#args + 1] = ua end
+    if ref ~= "" then args[#args + 1] = "-e"; args[#args + 1] = ref end
+    for _, h in ipairs(hdr) do args[#args + 1] = "-H"; args[#args + 1] = h end
+    args[#args + 1] = url
+    mp.command_native_async({ name = "subprocess", args = args, playback_only = false, capture_stdout = true }, function(ok, r)
+        local text = ok and r and r.status == 0 and r.stdout or ""
+        if text:find("#EXT%-X%-STREAM%-INF") and (depth or 0) < 1 then
+            -- a master: the audio rendition, else the first variant
+            local u = text:match('#EXT%-X%-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI="([^"]+)"') or text:match("#EXT%-X%-STREAM%-INF[^\n]*\n%s*([^#%s][^\n]*)")
+            if u then return hls_align(url_join(url, u), x, cb, (depth or 0) + 1) end
+        end
+        local t = 0
+        for d in text:gmatch("#EXTINF:%s*([%d%.]+)") do
+            local len = tonumber(d) or 0
+            if t + len > x then return cb(t + math.min(0.3, len / 2), t) end
+            t = t + len
+        end
+        cb(x, x)
+    end)
+end
+-- a single web file (a remux, 30 Mbps and more): fetching its audio again would cost the whole stream's bytes and
+-- fight playback for them. So mpv's own playback is listened to: a side branch of the audio filters prints the speech
+-- loudness every 0.1 s with the file's timestamps; each minute heard is a round
+local LISTEN_ROUND, LISTEN_MAX = 60, 8
+local function stop_listen()
+    if sync.listen then
+        sync.listen.timer:kill()
+        mp.commandv("af", "remove", "@anisync")
+        os.remove(sync.listen.file)
+        sync.listen = nil
+    end
+end
+local function listen_sync(key, lines, decide)
+    local dir = (os.getenv("TMPDIR") or "/tmp"):gsub("/$", "")
+    if dir:find("[:,;%[%]'\\]") then dir = "/tmp" end -- the path sits in a filter graph
+    local file = string.format("%s/ani-listen-%d-%d.txt", dir, mp.get_property_number("pid") or 0, os.time())
+    local graph = "asplit=2[o][m];[m]aformat=channel_layouts=mono,highpass=f=300,lowpass=f=3000,aresample=4000,"
+        .. "asetnsamples=n=400:p=0,astats=metadata=1:reset=1:measure_overall=RMS_level:measure_perchannel=none,"
+        .. "ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:direct=1:file=" .. file .. ",anullsink"
+    if not mp.commandv("af", "add", "@anisync:lavfi=[" .. graph .. "]") then
+        return mp.msg.warn("auto sync failed: mpv would not take the listening filter")
+    end
+    local heard, used, acc, round, off, tail, pts = {}, {}, { sum = {}, cnt = {} }, 0, 0, "", nil
+    local st = mp.get_property_number("demuxer-start-time") or 0
+    local L = { file = file }
+    sync.listen = L
+    L.timer = mp.add_periodic_timer(5, function()
+        if sync.key ~= key or not sync.on then return stop_listen() end
+        local f = io.open(file, "rb")
+        if not f then return end
+        f:seek("set", off)
+        local chunk = f:read("*a") or ""
+        f:close()
+        off = off + #chunk
+        chunk = tail .. chunk
+        local cut = chunk:match("^.*()\n") or 0
+        tail, chunk = chunk:sub(cut + 1), chunk:sub(1, cut)
+        for line in chunk:gmatch("[^\n]+") do
+            local p = line:match("pts_time:%s*([%-%d%.]+)")
+            if p then pts = tonumber(p)
+            elseif pts then
+                local db = line:match("RMS_level=(.+)$")
+                if db then
+                    -- the same loudness scale as speech_signal's (natural log of the power); silence is -inf
+                    heard[math.floor((pts - st) * 10 + 0.5)] = math.max(tonumber(db) or -120, -120) * 0.2303
+                    pts = nil
+                end
+            end
+        end
+        -- the stretches heard without a gap (a seek starts a new one), a minute each, not scored yet
+        local ks = {}
+        for k in pairs(heard) do if not used[k] then ks[#ks + 1] = k end end
+        table.sort(ks)
+        mp.msg.debug(string.format("auto sync: heard %d frames to score (%s .. %s), file at %d bytes", #ks, tostring(ks[1]), tostring(ks[#ks]), off))
+        local i = 1
+        while i <= #ks do
+            local j = i
+            while j < #ks and ks[j + 1] == ks[j] + 1 do j = j + 1 end
+            local n = LISTEN_ROUND * 10
+            while j - i + 1 >= n do
+                local env = {}
+                for k = ks[i], ks[i] + n - 1 do env[#env + 1] = heard[k]; used[k] = true end
+                score_round(acc, detrend(env), ks[i] / 10, lines)
+                round = round + 1
+                if decide(acc, round, round >= LISTEN_MAX, ks[i] / 10) then return stop_listen() end
+                i = i + n
+            end
+            i = j + 1
+        end
+    end)
+    mp.msg.verbose("auto sync: listening to playback (a single web file)")
+end
 local function start_sync()
     local t = sel_track("sub")
     local pos = mp.get_property_number("time-pos")
@@ -400,94 +629,173 @@ local function start_sync()
     local key = (mp.get_property("path") or "") .. "#" .. t.id
     if sync.key == key then return end
     sync.key = key
+    stop_listen()
     forget_auto_delay()
-    local ff, alass = find_bin({ "ffmpeg" }), find_bin({ "alass-cli", "alass" })
-    if not ff or not alass then sync.state = "missing"; return end
+    local ff = find_bin({ "ffmpeg" })
+    if not ff then sync.state = "missing"; return end
     if (t.codec or ""):find("pgs") or (t.codec or ""):find("dvd") or (t.codec or ""):find("dvb") then sync.state = "image"; return end
     local ext = t.external and t["external-filename"]
-    if not ext and not t["ff-index"] then sync.state = "failed"; return end
-    local dur = mp.get_property_number("duration") or 0
-    local span, from = 300, pos
-    if dur > 0 then span = math.min(span, dur); from = math.max(0, math.min(pos, dur - span)) end
-    local base = string.format("%s/ani-sync-%d-%d", (os.getenv("TMPDIR") or "/tmp"):gsub("/$", ""), mp.get_property_number("pid") or 0, os.time())
-    local wav, emb, inc, out = base .. ".wav", base .. ".emb.srt", base .. ".in.srt", base .. ".out.srt"
-    sync.state = "running"
-    local args = { ff, "-nostdin", "-v", "error", "-y" }
-    local function add(...) for _, v in ipairs({ ... }) do args[#args + 1] = tostring(v) end end
-    local function input(url)
-        if url:find("^https?://") then
-            local ua, ref = mp.get_property("user-agent") or "", mp.get_property("referrer") or ""
-            if ua ~= "" then add("-user_agent", ua) end
-            if ref ~= "" then add("-referer", ref) end
-            local hdr = mp.get_property_native("http-header-fields") or {}
-            if #hdr > 0 then add("-headers", table.concat(hdr, "\r\n") .. "\r\n") end
-            if url:find("%.m3u8") then add("-extension_picky", "0") end -- some hosts name their segments .png
-        end
-        add("-ss", string.format("%.2f", from), "-i", url)
+    if not ext and not t["ff-index"] then sync.state = "failed"; mp.msg.warn("auto sync: the track has no index"); return end
+    local function fail(why)
+        mp.msg.warn("auto sync failed: " .. tostring(why))
+        if sync.key == key then sync.state = "failed" end
     end
-    input(mp.get_property("stream-open-filename") or mp.get_property("path") or "")
-    local a, amap = sel_track("audio"), "0:a:0?"
-    if a and a.external and a["external-filename"] then input(a["external-filename"]); amap = "1:a:0"
-    elseif a and a["ff-index"] then amap = "0:" .. a["ff-index"] end
-    add("-t", span, "-map", amap, "-ac", "1", "-ar", "16000", wav)
-    if not ext then add("-t", span, "-map", "0:" .. t["ff-index"], "-c:s", "srt", emb) end
-    local function fail() if sync.key == key then sync.state = "failed" end end
-    mp.command_native_async({ name = "subprocess", args = args, playback_only = false, capture_stderr = true }, function(ok, r)
-        local list = {}
-        if ext then
-            for _, c in ipairs(cues(read_file(ext))) do
-                if c[1] >= from and c[1] <= from + span then list[#list + 1] = { c[1] - from, c[2] - from } end
+    local src = mp.get_property("stream-open-filename") or mp.get_property("path") or ""
+    local a = sel_track("audio")
+    local hls = src:find("%.m3u8") ~= nil
+    if not ext and not hls then -- a track inside the video file itself is timed to it
+        sync.state = "builtin"
+        return
+    end
+    local SPAN = SYNC_SPAN
+    -- a local playlist (ani's trimmed master): ffmpeg reads the renditions' own web urls, so the stream's headers
+    -- apply and only the audio is downloaded, not the video
+    local parts = not src:find("^%a+://") and src:find("%.m3u8$") and hls_parts(src)
+    local au, amap, su, smap = src, "0:a:0?", nil, nil
+    if parts then
+        au, amap = rendition(parts.audio, a) or parts.video, "0:a:0"
+        if not au then return fail("no audio in " .. src) end
+        if not ext then su, smap = rendition(parts.subs, t), "1:s:0" end
+        if not ext and not su then return fail("no subtitle playlist for track " .. t.id) end
+    else
+        if a and a.external and a["external-filename"] then au, amap = a["external-filename"], "0:a:0" -- its own track
+        elseif a and a["ff-index"] then amap = "0:" .. a["ff-index"] end
+        if not ext then su, smap = src, "1:" .. t["ff-index"] end
+    end
+    -- the stretches: from here on, then back before here when the film ends first
+    local dur, starts = mp.get_property_number("duration") or 0, {}
+    for i = 0, 2 * SYNC_ROUNDS do
+        local from = i <= SYNC_ROUNDS and pos + i * SPAN or pos - (i - SYNC_ROUNDS) * SPAN
+        if from >= 0 and (dur <= 0 or from < dur - 30) and #starts < SYNC_ROUNDS then starts[#starts + 1] = from end
+    end
+    if #starts == 0 then starts[1] = 0 end
+    local lines, seen_line = ext and spoken(cues(read_file(ext))) or {}, {}
+    local acc, round, t0, listen_only = { sum = {}, cnt = {} }, 0, mp.get_time(), false
+    -- after each round: true when settled (moved, or no clear match after the last round)
+    local function decide(acc, round, last, from)
+        local best, sc, ratio = best_shift(acc)
+        mp.msg.verbose(string.format("auto sync: round %d from %.0f s: %s (score %.3f, %.2fx) in %.1f s", round, from,
+            best and string.format("%+.1f s", best / 10) or "-", sc or 0, ratio or 0, mp.get_time() - t0))
+        local sure = best and sc > 0.1 and ratio >= 1.8
+        if not sure and not last then return false end
+        if not best or sc <= 0.05 or ratio < 1.5 then
+            sync.state = "unsure"
+            mp.msg.info("auto sync: no clear match, the timing stays")
+            return true
+        end
+        local d = best / 10
+        mp.msg.info(string.format("auto sync: %+.1f s (%.2fx, %d rounds)", d, ratio, round))
+        sync.state, sync.delay = "done", d
+        mp.set_property_number("sub-delay", d)
+        return true
+    end
+    -- a single web file: listen to playback instead of downloading it again
+    if src:find("^%a+://") and not hls and not (a and a.external) then
+        sync.state = "running"
+        return listen_sync(key, lines, decide)
+    end
+    local base = string.format("%s/ani-sync-%d-%d", (os.getenv("TMPDIR") or "/tmp"):gsub("/$", ""), mp.get_property_number("pid") or 0, os.time())
+    local raw, emb = base .. ".raw", base .. ".srt"
+    sync.tmp = { raw, emb }
+    sync.state = "running"
+    local function run_round(from_at, from, sub_at, sfrom)
+        local args = { ff, "-nostdin", "-v", "error", "-y" }
+        local function add(...) for _, v in ipairs({ ... }) do args[#args + 1] = tostring(v) end end
+        local function input(url, at, audio)
+            if url:find("^https?://") then
+                local ua, ref, hdr = web_headers()
+                if ua ~= "" then add("-user_agent", ua) end
+                if ref ~= "" then add("-referer", ref) end
+                if #hdr > 0 then add("-headers", table.concat(hdr, "\r\n") .. "\r\n") end
+                add("-rw_timeout", 15000000) -- a stalled host fails the round instead of hanging it
+                -- some hosts name their segments .png; one segment at a time over one connection: playback shares
+                -- the host, and busy ones answer a burst with 429 for everyone
+                if url:find("%.m3u8") then add("-extension_picky", "0", "-http_multiple", "0", "-http_persistent", "1", "-seg_max_retry", "2") end
+                -- and at most 12x real time after the first 20 s (a 3 minute round in ~15 s): hosts that limit requests
+                -- per address (the anime ones) refuse playback's own segments when a round bursts, and ffmpeg in mpv
+                -- then skips them
+                if audio and url:find("%.m3u8") then add("-readrate", "12", "-readrate_initial_burst", "20") end
             end
-        else
-            -- lines already up when the stretch starts come out cut at 0:00: they say nothing about the timing
-            for _, c in ipairs(cues(read_file(emb))) do if c[1] > 0.05 then list[#list + 1] = c end end
+            add("-ss", string.format("%.2f", at), "-i", url)
         end
-        os.remove(emb)
-        -- caption files often repeat a line (one cue per row of text): once is enough
-        local uniq = {}
-        for _, c in ipairs(list) do
-            local prev = uniq[#uniq]
-            if not prev or prev[1] ~= c[1] or prev[2] ~= c[2] then uniq[#uniq + 1] = c end
-        end
-        list = uniq
-        if sync.key ~= key or not ok or (r and r.status ~= 0) or #list < 4 then os.remove(wav); return fail() end
-        local f = io.open(inc, "w")
-        if not f then os.remove(wav); return fail() end
-        for i, c in ipairs(list) do f:write(string.format("%d\n%s --> %s\n.\n\n", i, srt_time(c[1]), srt_time(c[2]))) end
-        f:close()
-        mp.command_native_async({ name = "subprocess", args = { alass, "--no-split", "--disable-fps-guessing", wav, inc, out },
-            playback_only = false, capture_stdout = true, capture_stderr = true }, function(ok2, r2)
-            local got = cues(read_file(out))
-            os.remove(wav); os.remove(inc); os.remove(out)
+        input(au, from_at, true)
+        if su then input(su, sub_at) end
+        add("-t", SPAN, "-map", amap, "-af", "highpass=f=300,lowpass=f=3000", "-ac", 1, "-ar", 4000, "-f", "s16le", raw)
+        -- up to the end of the shift range past this stretch (one long file, like vidly's, starts at 0)
+        if su then add("-t", from + SPAN + SYNC_RANGE / 10 - sfrom, "-map", smap, "-c:s", "srt", emb) end
+        mp.msg.debug("auto sync: " .. table.concat(args, " "))
+        mp.msg.verbose(string.format("auto sync: fetching from %.1f s (asked %.1f) at %.1f s", from, from_at, mp.get_time() - t0))
+        mp.command_native_async({ name = "subprocess", args = args, playback_only = false, capture_stderr = true }, function(ok, r)
+            local sig = speech_signal(raw)
+            os.remove(raw)
+            if su then
+                -- lines already up when the stretch starts come out cut at 0:00: they say nothing about the timing
+                for _, c in ipairs(spoken(cues(read_file(emb)))) do
+                    local k = string.format("%.2f", c[1] + sfrom)
+                    -- rounds overlap: a line counts once
+                    if c[1] > 0.05 and not seen_line[k] then
+                        seen_line[k] = true
+                        lines[#lines + 1] = { c[1] + sfrom, c[2] + sfrom }
+                    end
+                end
+                os.remove(emb)
+            end
             if sync.key ~= key or not sync.on then return end
-            if not ok2 or (r2 and r2.status ~= 0) or #got == 0 then return fail() end
-            -- the shift of the middle line (every line moves the same with --no-split; the middle one is never clipped at 0)
-            local i = math.max(1, math.floor(math.min(#got, #list) / 2))
-            local d = got[i][1] - list[i][1]
-            if math.abs(d) > 60 then return fail() end
-            d = math.floor(d * 10 + 0.5) / 10 -- the delay buttons step by 0.1 s
-            sync.state, sync.delay = "done", d
-            mp.set_property_number("sub-delay", d)
+            local err = (r and r.stderr) or ""
+            -- the host is rationing requests: playback needs them more, so the rest is heard from playback instead
+            if (err:find("429") or err:find("Too Many")) and not listen_only then
+                listen_only = true
+                mp.msg.info("auto sync: the host is busy (429), listening to playback instead")
+                return listen_sync(key, lines, decide)
+            end
+            if not ok or (r and r.status ~= 0) or not sig or #sig < 300 then
+                return fail("ffmpeg: " .. (err ~= "" and err or "did not run"):sub(1, 400))
+            end
+            score_round(acc, sig, from, lines)
+            if not decide(acc, round, round >= #starts, from) then sync.next_round() end
         end)
-    end)
+    end
+    function sync.next_round()
+        -- not while playback is still filling its buffer: the host would serve both at once
+        local ahead = mp.get_property_number("demuxer-cache-duration") or 0
+        if ahead < 20 and not mp.get_property_bool("demuxer-cache-idle") and (sync.waited or 0) < 30 then
+            sync.waited = (sync.waited or 0) + 1
+            return mp.add_timeout(1, function() if sync.key == key then sync.next_round() end end)
+        end
+        sync.waited = 0
+        round = round + 1
+        hls_align(au, starts[round], function(at, from)
+            if sync.key ~= key then return end
+            -- the lines of a built-in track: this stretch and the shift range around it
+            if not su then return run_round(at, from) end
+            hls_align(su, math.max(0, from - SYNC_RANGE / 10), function(sat, sfrom)
+                if sync.key == key then run_round(at, from, sat, sfrom) end
+            end)
+        end)
+    end
+    mp.msg.verbose(string.format("auto sync: track %s, %d lines", t.id, #lines))
+    sync.next_round()
 end
 local function set_autosync(on)
     sync.on = on
     if not on then forget_auto_delay() end
     sync.key, sync.state = nil, nil
-    if on and not find_bin({ "alass-cli", "alass" }) then sync.state = "missing" end
+    stop_listen()
+    if on and not find_bin({ "ffmpeg" }) then sync.state = "missing" end
     save_subs()
 end
 local function sync_note()
     local s = sync.on and sync.state
-    if s == "running" then return "Listening to the audio…"
-    elseif s == "missing" then return "Needs alass: brew install alass"
+    if s == "running" then return "Listening for the speech…"
+    elseif s == "missing" then return "Needs ffmpeg: brew install ffmpeg"
     elseif s == "image" then return "Picture subtitles can't be synced"
-    elseif s == "failed" then return "Couldn't line this track up"
+    elseif s == "failed" then return "Couldn't hear this stream"
+    elseif s == "unsure" then return "No clear match: the timing stays"
+    elseif s == "builtin" then return "Built into the video: already in time"
     elseif s == "done" then
         return math.abs(sync.delay) < 0.05 and "Already in step with the speech" or string.format("Moved %+.1f s to match the speech", sync.delay)
     end
-    return "Lines each subtitle up with the speech"
+    return "Lines the subtitles up with the speech"
 end
 local function delay_text()
     local d = mp.get_property_number("sub-delay") or 0
@@ -497,11 +805,28 @@ local function delay_text()
     return math.abs(d) < 0.05 and "In sync" or v
 end
 
+-- ---------------------------------------------------------------- quality
+-- what is really playing: the picture's size by its width (a 2.39:1 film at 1920x800 is 1080p) and the video's
+-- bitrate, averaged over the last seconds. A copy under 600 kbps is poor (ani-cli prefers better ones when it can)
+local vbr_avg
+mp.observe_property("path", "string", function() vbr_avg = nil end)
+local function quality()
+    local vp = mp.get_property_native("video-params")
+    if not vp or not vp.w then return nil end
+    local res = vp.w >= 3200 and "2160p" or vp.w >= 1800 and "1080p" or vp.w >= 1200 and "720p" or vp.w >= 900 and "540p" or (vp.h .. "p")
+    local br = mp.get_property_number("video-bitrate")
+    if br and br > 0 then vbr_avg = vbr_avg and (vbr_avg * 0.95 + br * 0.05) or br end
+    if not vbr_avg then return res, nil, false end
+    local rate = vbr_avg >= 1e6 and string.format("%.1f Mbps", vbr_avg / 1e6) or string.format("%d kbps", math.floor(vbr_avg / 1000))
+    return res, rate, vbr_avg < 600000
+end
+
 -- ---------------------------------------------------------------- menus
 -- the menus are drawn like cinejoy's: a Mantle panel (12 px corners, a faint rim), a header over a divider, then
 -- 40 px rows that light up under the mouse; the chosen row ends in a green check. Sizes are design px times u
 local search = { text = "", focus = false }
 local track_scroll = 0
+local scroll_to_sel = true -- the next time the track list draws, it shows the chosen track
 local KEYS = {
     { "Next episode", "n" }, { "Previous episode", "b" }, { "Skip opening / recap", "o" }, { "Skip ending", "e" },
     { "Forward / back 85 s", "shift ← →" }, { "Seek 5 s", "← →" }, { "Subtitles", "c" }, { "Next source", "S" },
@@ -575,8 +900,8 @@ end
 local function anchor_right(pw, ph) return g.pop.right - pw, g.pop.bottom - ph end
 local function anchor_on(cx, pw, ph) return math.max(g.x0, math.min(w - g.x0 - pw, (cx or w / 2) - pw / 2)), g.pop.bottom - ph end
 
--- Subtitles: Off, the delay (opens the style page), the auto sync switch, a search over the languages when there are
--- many, then the tracks
+-- Subtitles, everything in one panel: on the left the tracks (Off and the languages, a search when there are many), on
+-- the right Timing (auto sync and the delay) and Look (size, position, colour, background). Narrow windows stack them
 local function draw_subs()
     local all = sub_tracks()
     local tracks = all
@@ -587,45 +912,75 @@ local function draw_subs()
             if t.name:lower():find(q, 1, true) or t.code:lower():find(q, 1, true) then tracks[#tracks + 1] = t end
         end
     end
-    local pw, R = 344 * u, 40 * u
-    local with_search = #all > 5
-    local fixed = 46 * u + 6 * u + 2 * R + 54 * u + (with_search and 44 * u or 0) + 36 * u
-    local rows = math.max(0, math.min(#tracks, math.floor((g.pop.bottom - 14 * u - fixed) / R)))
+    local cw, R, SR, LH = 344 * u, 36 * u, 38 * u, 28 * u -- column, track rows, setting rows, section labels
+    local with_search = #all > 6
+    local wide = w - 2 * g.x0 >= 2 * cw + 20 * u
+    local settings_h = LH + 50 * u + SR + LH + 4 * SR + 10 * u
+    local more = search.text == "" and (mp.get_property_native("user-data/ani/subs_more") or 0) or 0
+    local list_fixed = LH + R + (with_search and 40 * u or 0) + (more > 0 and R or 0) + 8 * u
+    local room = g.pop.bottom - 14 * u - 50 * u - (wide and 0 or settings_h) - list_fixed
+    local rows = math.max(0, math.min(#tracks, math.floor(room / R), wide and math.max(5, math.floor((settings_h - list_fixed) / R)) or 4))
+    if scroll_to_sel then -- opened: the list starts at the chosen track
+        scroll_to_sel = false
+        for i, t in ipairs(tracks) do if t.selected and i > rows then track_scroll = i - rows end end
+    end
     track_scroll = math.max(0, math.min(track_scroll, #tracks - rows))
-    local ph = fixed + math.max(rows, #tracks == 0 and 1 or 0) * R
+    local list_h = list_fixed + math.max(rows, #tracks == 0 and 1 or 0) * R
+    local pw = wide and 2 * cw or cw
+    local ph = 50 * u + (wide and math.max(list_h, settings_h) or list_h + settings_h)
     local x, y = anchor_right(pw, ph)
     panel(x, y, pw, ph)
-    header(x, y, pw, "Subtitles", nil, "Style", "page:style")
-    local cy = y + 52 * u
-    local rx0, rw, right = x + 6 * u, pw - 12 * u, x + pw - 16 * u
+    header(x, y, pw, "Subtitles")
+    local cy = y + 50 * u
+    local rx0, rw, right = x + 6 * u, cw - 12 * u, x + cw - 16 * u
+    local function section(title, line)
+        if line then hline(x + 16 * u, cy + 2 * u, cw - 32 * u) end
+        label(title, x + 16 * u, cy + LH / 2 + 3 * u, 11 * u, C.overlay, 0, 4, true)
+        cy = cy + LH
+    end
+    local function name(str, h) label(str, x + 16 * u, cy + (h or SR) / 2, 14 * u, C.text, 0, 4, false) end
+    local function stepper(title, value, minus, plus, value_id, value_color)
+        name(title)
+        local bs = 28 * u
+        local function btn(id, bx, is_plus)
+            local hot = hover == id
+            add_hit(id, "rect", bx - 2 * u, cy + SR / 2 - bs / 2 - 2 * u, bs + 4 * u, bs + 4 * u)
+            shape(rrect(bx, cy + SR / 2 - bs / 2, bs, bs, 6 * u), { hot and "45475a" or C.surface, 0 })
+            local mx0, my0 = bx + bs / 2, cy + SR / 2
+            shape(rrect(mx0 - 5 * u, my0 - 0.75 * u, 10 * u, 1.5 * u, 0.75 * u), { C.text, 0 })
+            if is_plus then shape(rrect(mx0 - 0.75 * u, my0 - 5 * u, 1.5 * u, 10 * u, 0.75 * u), { C.text, 0 }) end
+        end
+        btn(plus, right - bs, true)
+        btn(minus, right - bs - 72 * u - bs, false)
+        local vx = right - bs - 36 * u
+        if value_id then -- the value itself is a button (the delay: back to where it belongs)
+            local hot = hover == value_id
+            add_hit(value_id, "rect", vx - 34 * u, cy + SR / 2 - 13 * u, 68 * u, 26 * u)
+            if hot then shape(rrect(vx - 34 * u, cy + SR / 2 - 13 * u, 68 * u, 26 * u, 6 * u), { C.text, 238 }) end
+        end
+        label(value, vx, cy + SR / 2, 13.5 * u, value_color or C.text, 0, 5, true)
+        cy = cy + SR
+    end
+
+    -- Track
+    section("TRACK")
     local off = mp.get_property("sid") == "no"
     row_hit("track:off", rx0, cy, rw, R)
     label("Off", x + 16 * u, cy + R / 2, 14 * u, off and C.text or C.sub, 0, 4, off)
     if off then check(right - 9 * u, cy + R / 2) end
     cy = cy + R
-    row_hit("page:style:delay", rx0, cy, rw, R)
-    label("Delay", x + 16 * u, cy + R / 2, 14 * u, C.sub, 0, 4, false)
-    label(delay_text(), right - 16 * u, cy + R / 2, 13 * u, sync.on and sync.state == "done" and C.mauve or C.text, 0, 6, false)
-    stroke(right - 5 * u, cy + R / 2, 14 * u, C.overlay, { { 9, 5 }, { 16, 12 }, { 9, 19 } }, 2.2)
-    cy = cy + R
-    local sh = 54 * u
-    row_hit("autosync", rx0, cy, rw, sh)
-    label("Auto sync to audio", x + 16 * u, cy + 19 * u, 14 * u, C.text, 0, 4, false)
-    label(fit(sync_note(), pw - 92 * u, 11.5 * u), x + 16 * u, cy + 37 * u, 11.5 * u, sync.on and sync.state == "missing" and C.peach or C.overlay, 0, 4, false)
-    toggle_sw(right, cy + sh / 2, sync.on)
-    cy = cy + sh
     if with_search then
-        local fx, fy, fw, fh = x + 14 * u, cy + 6 * u, pw - 28 * u, 32 * u
+        local fx, fy, fw, fh = x + 14 * u, cy + 4 * u, cw - 28 * u, 32 * u
         add_hit("search", "rect", fx, fy, fw, fh)
         shape(rrect(fx, fy, fw, fh, 6 * u), { C.crust, 40 }, { search.focus and C.mauve or C.text, search.focus and 60 or 228 }, 1 * u)
         stroke(fx + 16 * u, fy + fh / 2, 15 * u, C.overlay, concat(arc(10.5, 10.5, 6.5, 0, 360, 16), { { 15.5, 15.5 }, { 20.5, 20.5 } }), 2.0)
-        local tx = search.text ~= "" and search.text or (search.focus and "" or "Search languages")
+        local tx = search.text ~= "" and search.text or (search.focus and "" or string.format("Search %d languages", #all))
         label(tx, fx + 30 * u, fy + fh / 2, 13 * u, search.text ~= "" and C.text or C.overlay, 0, 4, false)
         if search.focus and (mp.get_time() * 2) % 2 < 1.2 then
             local cxp = fx + 31 * u + ulen(search.text) * 13 * 0.6 * u
             shape(rrect(cxp, fy + 8 * u, 1.6 * u, fh - 16 * u, 0), { C.mauve, 0 })
         end
-        cy = cy + 44 * u
+        cy = cy + 40 * u
     end
     if #tracks == 0 then
         label(#all == 0 and "No subtitles for this one" or "No language matches", x + 16 * u, cy + R / 2, 13 * u, C.overlay, 0, 4, false)
@@ -637,7 +992,7 @@ local function draw_subs()
         row_hit("track:" .. t.id, rx0, cy, rw, R)
         chip(t.code, x + 16 * u, cy + R / 2, 4, t.selected and C.text or C.sub, 10.5, 34 * u)
         local tagw = t.tag ~= "" and (ulen(t.tag) * 11 * 0.62 + 10) * u or 0
-        label(fit(t.name, pw - 60 * u - 40 * u - tagw, 14 * u), x + 60 * u, cy + R / 2, 14 * u, t.selected and C.text or C.sub, 0, 4, t.selected)
+        label(fit(t.name, cw - 60 * u - 40 * u - tagw, 14 * u), x + 60 * u, cy + R / 2, 14 * u, t.selected and C.text or C.sub, 0, 4, t.selected)
         if t.tag ~= "" then label(t.tag, right - 28 * u, cy + R / 2, 11 * u, C.overlay, 0, 6, false) end
         if t.selected then check(right - 9 * u, cy + R / 2) end
         cy = cy + R
@@ -646,98 +1001,54 @@ local function draw_subs()
         local th = rows * R
         local bh = math.max(18 * u, th * rows / #tracks)
         local by = list_top + (th - bh) * track_scroll / (#tracks - rows)
-        shape(rrect(x + pw - 5 * u, by + 4 * u, 3 * u, bh - 8 * u, 1.5 * u), { C.text, 200 })
+        shape(rrect(x + cw - 5 * u, by + 4 * u, 3 * u, bh - 8 * u, 1.5 * u), { C.text, 200 })
     end
-    g.list = { x = x, y = list_top, w = pw, h = rows * R, more = #tracks > rows }
-    hline(x, cy + 2 * u, pw)
-    label("j cycles tracks · ANI_CLI_SUB_LANGS picks which load", x + 16 * u, cy + 20 * u, 11.5 * u, C.overlay, 0, 4, false)
-end
+    g.list = { x = x, y = list_top, w = cw, h = rows * R, more = #tracks > rows }
+    if more > 0 then -- the other versions ani-cli found, three at a time
+        row_hit("subs:more", rx0, cy, rw, R)
+        local hot = hover == "subs:more"
+        label(string.format("Load more versions (%d)", more), x + 16 * u, cy + R / 2, 13.5 * u, hot and C.text or C.mauve, 0, 4, false)
+        cy = cy + R
+    end
 
--- Subtitle style: size, delay (the two "which came first" cards), auto sync, colour, position, outline, shadow,
--- background, the video's bars
-local function draw_style()
-    local pw, R = 344 * u, 38 * u
-    local ph = 46 * u + 6 * u + 8 * R + 58 * u + 54 * u + 10 * u
-    local x, y = anchor_right(pw, ph)
-    panel(x, y, pw, ph)
-    header(x, y, pw, "Subtitle style", "subs")
-    local cy = y + 52 * u
-    local rx0, rw, right = x + 6 * u, pw - 12 * u, x + pw - 16 * u
-    local function name(str, dim) label(str, x + 16 * u, cy + R / 2, 14 * u, dim and C.overlay or C.text, 0, 4, false) end
-    local function stepper(title, value, minus, plus, dim)
-        name(title, dim)
-        local bs = 28 * u
-        local function btn(id, bx, is_plus)
-            local hot = hover == id
-            add_hit(id, "rect", bx - 2 * u, cy + R / 2 - bs / 2 - 2 * u, bs + 4 * u, bs + 4 * u)
-            shape(rrect(bx, cy + R / 2 - bs / 2, bs, bs, 6 * u), { hot and "45475a" or C.surface, 0 })
-            local mx0, my0 = bx + bs / 2, cy + R / 2
-            shape(rrect(mx0 - 5 * u, my0 - 1 * u, 10 * u, 2 * u, 1 * u), { dim and C.overlay or C.text, 0 })
-            if is_plus then shape(rrect(mx0 - 1 * u, my0 - 5 * u, 2 * u, 10 * u, 1 * u), { dim and C.overlay or C.text, 0 }) end
-        end
-        btn(plus, right - bs, true)
-        btn(minus, right - bs - 64 * u - bs, false)
-        label(value, right - bs - 32 * u, cy + R / 2, 13.5 * u, dim and C.overlay or C.text, 0, 5, true)
-        cy = cy + R
-    end
-    local function swatches(title, list, cur, prefix, ring)
-        name(title)
-        for i, hexc in ipairs(list) do
-            local sx = right - 10 * u - (#list - i) * 26 * u
-            local on = cur == hexc
-            add_hit(prefix .. hexc, "circle", sx, cy + R / 2, 12 * u)
-            if on then shape(circle(sx, cy + R / 2, 12.5 * u), nil, { C.text, 0 }, 1.6 * u) end
-            shape(circle(sx, cy + R / 2, (on and 8.5 or 10) * u), { hexc, 0 }, ring and { C.text, 200 } or nil, 1 * u)
-        end
-        cy = cy + R
-    end
-    stepper("Size", string.format("%d%%", math.floor((mp.get_property_number("sub-scale") or 1) * 100 + 0.5)), "size-", "size+")
-    -- delay: the value, which resets it when it is not where it belongs, then two cards named for what you notice
-    name("Delay")
-    local d = mp.get_property_number("sub-delay") or 0
-    local home = (sync.on and sync.delay) or 0
-    local dv = delay_text()
-    if math.abs(d - home) >= 0.05 then
-        local pwid = (ulen(dv) * 13 * 0.62 + 58) * u
-        local hot = hover == "delay0"
-        add_hit("delay0", "rect", right - pwid, cy + R / 2 - 12 * u, pwid, 24 * u)
-        shape(rrect(right - pwid, cy + R / 2 - 12 * u, pwid, 24 * u, 6 * u), { hot and "45475a" or C.surface, 0 })
-        label(dv, right - pwid + 10 * u, cy + R / 2, 13 * u, C.text, 0, 4, true)
-        label("reset", right - 9 * u, cy + R / 2, 11.5 * u, C.overlay, 0, 6, false)
+    -- the settings: a second column, or under the tracks
+    if wide then
+        shape(rrect(x + cw, y + 47 * u, math.max(1, 1 * u), ph - 47 * u, 0), { C.text, 232 })
+        x, cy = x + cw, y + 50 * u
+        rx0, right = x + 6 * u, x + cw - 16 * u
     else
-        label(dv, right, cy + R / 2, 13 * u, sync.on and sync.state == "done" and C.mauve or C.overlay, 0, 6, false)
+        cy = y + 50 * u + list_h
     end
-    cy = cy + R
-    local gap, bh = 8 * u, 50 * u
-    local bw = (pw - 32 * u - gap) / 2
-    local function card(id, i, title, note)
-        local bx = x + 16 * u + (i - 1) * (bw + gap)
-        local hot = hover == id
-        add_hit(id, "rect", bx, cy, bw, bh)
-        shape(rrect(bx, cy, bw, bh, 8 * u), { hot and "45475a" or C.surface, hot and 0 or 60 }, { C.text, hot and 225 or 236 }, 1 * u)
-        label(title, bx + bw / 2, cy + bh / 2 - 8 * u, 13.5 * u, C.text, 0, 5, true)
-        label(note, bx + bw / 2, cy + bh / 2 + 10 * u, 11 * u, C.overlay, 0, 5, false)
-    end
-    -- heard the line before it showed: the subtitles are late, so they come sooner (less delay); saw it first: later
-    card("delay-", 1, "Heard it first", "show subtitles sooner")
-    card("delay+", 2, "Saw it first", "show subtitles later")
-    cy = cy + bh + 8 * u
-    local sh = 54 * u
+    -- Timing: auto sync, then the delay (− shows them sooner, + later; the value goes back to where it belongs)
+    section("TIMING", not wide)
+    local sh = 50 * u
     row_hit("autosync", rx0, cy, rw, sh)
-    label("Auto sync to audio", x + 16 * u, cy + 19 * u, 14 * u, C.text, 0, 4, false)
-    label(fit(sync_note(), pw - 92 * u, 11.5 * u), x + 16 * u, cy + 37 * u, 11.5 * u, sync.on and sync.state == "missing" and C.peach or C.overlay, 0, 4, false)
+    label("Auto sync to speech", x + 16 * u, cy + 17 * u, 14 * u, C.text, 0, 4, false)
+    local warn = sync.on and (sync.state == "missing" or sync.state == "failed" or sync.state == "unsure")
+    label(fit(sync_note(), cw - 92 * u, 11.5 * u), x + 16 * u, cy + 35 * u, 11.5 * u, warn and C.peach or C.overlay, 0, 4, false)
     toggle_sw(right, cy + sh / 2, sync.on)
     cy = cy + sh
-    swatches("Colour", SUB_COLORS, (mp.get_property("sub-color") or ""):sub(-6):lower(), "color:")
+    local d = mp.get_property_number("sub-delay") or 0
+    local home = (sync.on and sync.delay) or 0
+    local auto = sync.on and sync.state == "done" and math.abs(d - home) < 0.05
+    local dv = sync.on and sync.state == "running" and "…" or (math.abs(d) < 0.05 and "0.0 s" or string.format("%+.1f s", d))
+    stepper("Delay", dv, "delay-", "delay+", math.abs(d - home) >= 0.05 and "delay0" or nil, auto and C.mauve or C.text)
+
+    -- Look
+    section("LOOK", true)
+    stepper("Size", string.format("%d%%", math.floor((mp.get_property_number("sub-scale") or 1) * 100 + 0.5)), "size-", "size+")
     stepper("Position", string.format("%d", mp.get_property_number("sub-pos") or 100), "pos-", "pos+")
-    -- with a background box mpv draws no shadow (dimmed then); the outline size becomes the box's padding
-    local ol = mp.get_property_number("sub-outline-size") or 1.65
-    stepper("Outline", ol < 0.05 and "Off" or string.format("%.1f", ol), "outline-", "outline+")
-    local shd = mp.get_property_number("sub-shadow-offset") or 0
-    stepper("Shadow", shd < 0.05 and "Off" or string.format("%.1f", shd), "shadow-", "shadow+", sub_bg > 0)
+    name("Colour")
+    local cur = (mp.get_property("sub-color") or ""):sub(-6):lower()
+    for i, hexc in ipairs(SUB_COLORS) do
+        local sx = right - 10 * u - (#SUB_COLORS - i) * 26 * u
+        local on = cur == hexc
+        add_hit("color:" .. hexc, "circle", sx, cy + SR / 2, 12 * u)
+        if on then shape(circle(sx, cy + SR / 2, 12.5 * u), nil, { C.text, 0 }, 1.6 * u) end
+        shape(circle(sx, cy + SR / 2, (on and 8.5 or 10) * u), { hexc, 0 })
+    end
+    cy = cy + SR
     stepper("Background", sub_bg == 0 and "Off" or string.format("%d%%", sub_bg), "bg-", "bg+")
-    -- the video's bars: dark swatches, so each gets a faint ring
-    swatches("Video bars", BAR_COLORS, (mp.get_property("background-color") or ""):sub(-6):lower(), "bars:", true)
 end
 
 -- Source: every stream ani-cli found for this episode; picking one reloads it at the same moment
@@ -771,13 +1082,13 @@ local function draw_sourcemenu()
     label(#names > 1 and "Keeps your place · S for the next one" or "The only stream found for this one", x + 16 * u, cy + 20 * u, 11.5 * u, C.overlay, 0, 4, false)
 end
 
--- Settings (the speed button): four tiles, the auto switches, then links to the style page and the shortcuts
+-- Settings (the speed button): four tiles, the auto switches, then a link to the shortcuts
 local function draw_settings()
     local as_on = mp.get_property_native("user-data/ani/auto_skip")
     local has_ani = as_on ~= nil
     local pw, R = 344 * u, 44 * u
     local th = 54 * u
-    local ph = 46 * u + 14 * u + 2 * th + 8 * u + 10 * u + (has_ani and 3 * R + 10 * u or 0) + 2 * 40 * u + 8 * u
+    local ph = 46 * u + 14 * u + 2 * th + 8 * u + 10 * u + (has_ani and 3 * R + 10 * u or 0) + 40 * u + 8 * u
     local x, y = anchor_right(pw, ph)
     panel(x, y, pw, ph)
     header(x, y, pw, "Settings")
@@ -787,12 +1098,11 @@ local function draw_settings()
     local names = mp.get_property_native("user-data/ani/sources") or {}
     local n = mp.get_property_native("user-data/ani/source")
     local src = (n and names[n]) and (names[n]:match("^(.-)%s*%(") or names[n]) or "—"
-    local vh = mp.get_property_native("video-params/h")
     local st = sel_track("sub")
     local subv = st and ((st.lang and (LANG[st.lang:sub(1, 2):lower()] or st.lang)) or st.title or "On") or "Off"
     local tiles = {
         { "SOURCE", src, #names > 0 and "page:src" or nil },
-        { "QUALITY", vh and (vh .. "p") or "—", nil },
+        { "QUALITY", quality() or "—", nil },
         { "SUBTITLES", subv, "page:subs" },
         { "SPEED", string.format("%gx", mp.get_property_number("speed") or 1), "speed:cycle" },
     }
@@ -827,7 +1137,6 @@ local function draw_settings()
         stroke(right - 5 * u, cy + 20 * u, 14 * u, C.overlay, { { 9, 5 }, { 16, 12 }, { 9, 19 } }, 2.2)
         cy = cy + 40 * u
     end
-    link("page:style", "Subtitle style")
     link("page:keys", "Keyboard shortcuts", "?")
 end
 
@@ -873,7 +1182,6 @@ local function draw_popover()
     if pop_kind == "src" then return draw_sourcemenu() end
     if pop_kind == "skip" then return draw_skipmenu() end
     if pop_kind == "set" then return draw_settings() end
-    if pop_kind == "style" then return draw_style() end
     return draw_subs()
 end
 
@@ -1046,13 +1354,18 @@ local function draw()
     label(trunc(big or "", tmax, 24 * u), tx0, ty0 + 30 * u, 24 * u, "ffffff", 0, 4, true)
     local mline = table.concat(meta, "  ·  ")
     local my0 = ty0 + 58 * u
-    if filler then
-        shape(rrect(tx0, my0 - 8 * u, 46 * u, 16 * u, 8 * u), { C.peach, 0 })
-        label("FILLER", tx0 + 23 * u, my0, 9.5 * u, C.crust, 0, 5, true)
-        if mline ~= "" then label(mline, tx0 + 56 * u, my0, 13 * u, C.sub, 0, 4, false) end
-    elseif mline ~= "" then
-        label(mline, tx0, my0, 13 * u, C.sub, 0, 4, false)
+    local mx = tx0
+    -- the quality chip: resolution and bitrate, peach for a poor copy
+    local res, rate, poor = quality()
+    if res then
+        mx = mx + chip(rate and (res .. "  ·  " .. rate) or res, mx, my0, 4, poor and C.peach or C.text, 10.5) + 10 * u
     end
+    if filler then
+        shape(rrect(mx, my0 - 8 * u, 46 * u, 16 * u, 8 * u), { C.peach, 0 })
+        label("FILLER", mx + 23 * u, my0, 9.5 * u, C.crust, 0, 5, true)
+        mx = mx + 56 * u
+    end
+    if mline ~= "" then label(mline, mx, my0, 13 * u, C.sub, 0, 4, false) end
     -- dock: three floating glass pills (playback · progress · settings) that rise with a little spring
     yoff = dock_off
     local cy = g.cy
@@ -1294,10 +1607,13 @@ local function on_click(ev)
     elseif id == "full" then mp.commandv("cycle", "fullscreen")
     elseif id == "speed" then if popup and pop_kind == "set" then popup = false else popup, pop_kind = true, "set" end
     elseif id == "speed:cycle" then cycle_speed()
-    elseif id == "cc" then if popup and (pop_kind == "subs" or pop_kind == "style") then popup = false else popup, pop_kind = true, "subs" end
-    elseif id and id:find("^page:") then popup, pop_kind, track_scroll = true, id:match("^page:(%a+)"), 0
+    elseif id == "cc" then if popup and (pop_kind == "subs" or pop_kind == "style") then popup = false else popup, pop_kind, scroll_to_sel = true, "subs", true end
+    elseif id and id:find("^page:") then
+        popup, pop_kind, track_scroll, scroll_to_sel = true, id:match("^page:(%a+)"), 0, true
+        if pop_kind == "style" then pop_kind = "subs" end
     elseif id == "close" then popup = false
     elseif id == "autosync" then set_autosync(not sync.on)
+    elseif id == "subs:more" then mp.commandv("script-message", "ani-more-subs")
     elseif id == "search" then search.focus = true
     elseif id == "keys" then if popup and pop_kind == "keys" then popup = false else popup, pop_kind = true, "keys" end
     elseif id == "auto_skip" then mp.commandv("script-message-to", "ani", "toggle", "skip")
@@ -1375,11 +1691,12 @@ local function update_binding()
 end
 
 local function tick()
+    -- auto sync works on the stream, not the window: it runs while the window is minimized or not drawn yet too
+    if sync.on and (not sync_check or mp.get_time() - sync_check > 0.5) then sync_check = mp.get_time(); start_sync() end
     w, h = mp.get_osd_size()
     if (not w or w == 0) and opts.dump ~= "" then w, h = 1280, 720 end -- offscreen check without a window
     if not w or w == 0 then return end
     sync_ranges()
-    if sync.on and (not sync_check or mp.get_time() - sync_check > 0.5) then sync_check = mp.get_time(); start_sync() end
     local was = hover
     hover = inside and find_hit(mx, my) or nil
     if hover ~= was then mp.set_property_native("user-data/glass/hover", hover or "") end -- for testing the hit areas over IPC
@@ -1443,7 +1760,7 @@ if opts.dump ~= "" then -- tests without a window: a pretend mouse ("script-mess
     mp.register_script_message("glass-mouse", function(x, y) mx, my, inside, last_move = tonumber(x), tonumber(y), true, mp.get_time() end)
 end
 mp.add_key_binding("c", "glass_subs", function()
-    if popup and (pop_kind == "subs" or pop_kind == "style") then popup = false else popup, pop_kind = true, "subs" end
+    if popup and (pop_kind == "subs" or pop_kind == "style") then popup = false else popup, pop_kind, scroll_to_sel = true, "subs", true end
 end)
 mp.add_key_binding("h", "glass_keys", function()
     if mp.get_property_native("user-data/ani/auto_skip") == nil then return end
@@ -1451,4 +1768,9 @@ mp.add_key_binding("h", "glass_keys", function()
 end)
 mp.add_key_binding("ESC", "glass_close", function() if popup then popup = false else mp.commandv("set", "fullscreen", "no") end end)
 mp.add_periodic_timer(1 / 60, tick) -- 60 fps: animations follow the display instead of stepping
-mp.register_event("shutdown", function() ov:remove() end)
+mp.register_event("shutdown", function()
+    ov:remove()
+    -- a sync round or the listening still going: mpv ends its ffmpeg, its files stay otherwise
+    stop_listen()
+    for _, f in ipairs(sync.tmp or {}) do os.remove(f) end
+end)

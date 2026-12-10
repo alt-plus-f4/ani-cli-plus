@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/alt-plus-f4/ani-cli-plus/main/insta
 ```
 
 Downloads the release for your system into `~/.local/share/ani-cli-plus`, links `~/.local/bin/ani` to it and installs
-mpv, fzf and alass when they are missing (Homebrew on macOS; on Linux install `mpv` with your package manager). Run it again to update.
+mpv and fzf when they are missing (Homebrew on macOS; on Linux install `mpv` with your package manager). Run it again to update.
 
 - With the Raycast extension (macOS, needs Node.js): `curl -fsSL …/install.sh | sh -s -- --raycast`
 - From a clone: `./install.sh --link` builds with cargo and links `ani` to the clone (for working on it)
@@ -29,7 +29,7 @@ mpv, fzf and alass when they are missing (Homebrew on macOS; on Linux install `m
 brew install alt-plus-f4/tap/ani-cli-plus
 ```
 
-Installs the release with mpv, fzf and alass; `brew upgrade` updates it. The Raycast extension finds this `ani` by itself
+Installs the release with mpv, fzf and ffmpeg; `brew upgrade` updates it. The Raycast extension finds this `ani` by itself
 (`brew info ani-cli-plus` shows how to add the extension). New releases reach the tap with
 the release workflow (`HOMEBREW_TAP_KEY`: a deploy key with write access to the tap), or by hand with
 `packaging/homebrew/update-formula.sh vX.Y.Z <tap clone>`.
@@ -219,18 +219,22 @@ window.
   edge; on a button they stay 6 s, while paused 5 s.
 - **Menus**: styled like cinejoy's in Catppuccin Mocha: a Mantle panel with 12 px corners, a header over a divider,
   40 px rows that light up under the mouse, a green check on the chosen one. Sub-pages have a back arrow.
-- **Subtitles**: `CC` (or the `c` key) lists Off, the delay, **Auto sync to audio** and the tracks (a language chip
-  each; a search field shows up with more than five, and the wheel scrolls a long list). **Style ›** opens the
-  **Subtitle style** page: size, delay (**Heard it first** /
-  **Saw it first** buttons, 0.1 s a click; the value resets it), auto sync, position, caption colour (7 Catppuccin colours),
-  **outline** thickness, **shadow** distance and a **background** box (off, 25–100 % opacity). With the box on the outline
-  becomes its padding and the shadow is off (mpv uses one colour for both). The last row, **Video bars**, picks the colour
-  of the bars above and below the picture (black or a Mocha shade). Everything but the delay persists in
+- **Subtitles**: `CC` (or the `c` key) opens one panel. **Track** on the left: Off, then the tracks in your subtitle
+  languages (`ANI_CLI_SUB_LANGS`, English by default), a language chip each; a search field shows up with more than six
+  and the wheel scrolls a long list. Movies and series get up to three downloaded versions at first; **Load more
+  versions (N)** adds three more each click (up to twelve, different timings and SDH ones). On the right, **Timing**:
+  the **Auto sync to speech** switch and the delay (−/+ 0.1 s a click; the value resets it); **Look**: size, position,
+  caption colour (7 Catppuccin colours) and a background box. Everything but the delay persists in
   `~/.local/state/ani-cli/mpv-subs.conf`.
-- **Auto sync to audio** lines the subtitle track up with the speech, once per track: ffmpeg takes 5 minutes of audio
-  from where you are and [alass](https://github.com/kaegi/alass) finds the offset that fits best, which becomes the
-  delay (shown as **Auto · +0.4 s**; the buttons still nudge it). It needs alass (`brew install alass`); without it the
-  switch says so. Picture-based subtitles (PGS / DVD) can't be synced.
+- **Auto sync to speech** lines the subtitle track up with what is said, once per track, without extra tools beyond
+  ffmpeg: it compares the speech loudness with the subtitle lines over every shift within ±90 s and takes the shift
+  that stands out clearly (else it leaves the timing alone and says so). On streamed playlists ffmpeg fetches only the
+  audio (3 minutes a round, usually settled in 2–4 s); on a single big file (the 1080p remuxes) mpv's own playback is
+  listened to instead, a minute a round, so nothing is downloaded twice. Picture subtitles (PGS / DVD) can't be synced,
+  and a track built into the video file is already in time.
+- **Quality**: under the title, a chip shows what is really playing: resolution and video bitrate (peach for a poor copy
+  under 600 kbps). When the first sources only have a poor copy, ani waits up to 3 s for a better one (the 1080p
+  remuxes) before settling.
 - Double-clicking the controls or a popover never toggles fullscreen (quick clicks on buttons used to); double-clicking
   the video still does.
 - **Source**: when there is more than one stream, a button left of `CC` lists them (the playing one ticked). Picking

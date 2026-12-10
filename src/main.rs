@@ -334,7 +334,7 @@ fn doctor() -> ! {
     if trackers::anilist_token().is_some() { ok("AniList token present") } else { opt("AniList not connected (--anilist-login)") }
     if c.letterboxd_user.is_empty() { opt("ANI_CLI_LETTERBOXD_USER not set") } else { ok(&format!("Letterboxd: {}", c.letterboxd_user)) }
     if lbapi::logged_in() { ok("Letterboxd API signed in (finished movies are logged)") } else if lbapi::configured() { opt("Letterboxd API key set, not signed in (--letterboxd-login)") } else { opt("no Letterboxd API key (optional: ANI_CLI_LETTERBOXD_API_KEY / _SECRET)") }
-    if util::have("alass-cli") || util::have("alass") { ok("alass (subtitle auto sync)") } else { opt("alass missing: no subtitle auto sync (brew install alass)") }
+    if util::have("ffmpeg") { ok("ffmpeg (subtitle auto sync)") } else { opt("ffmpeg missing: no subtitle auto sync (brew install ffmpeg)") }
     if util::have("fzf") { ok("fzf (pickers with previews)") } else { opt("fzf missing: numbered prompts instead (brew install fzf)") }
     println!("\nPaths\n  history  {}\n  cache    {}\n  config   {}", c.histfile.display(), c.cache.display(), c.conf_file.display());
     std::process::exit(0)

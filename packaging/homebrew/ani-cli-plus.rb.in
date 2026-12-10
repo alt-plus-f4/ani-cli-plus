@@ -26,7 +26,7 @@ class AniCliPlus < Formula
     end
   end
 
-  depends_on "alass"
+  depends_on "ffmpeg"
   depends_on "fzf"
   depends_on "mpv"
   on_macos do

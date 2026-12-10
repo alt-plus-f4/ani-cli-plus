@@ -328,13 +328,16 @@ fn res_bingr(j: &Job) -> Found {
     (c, subs, w)
 }
 
-/// 111477: raw mkv/mp4 remux files, very large, no subtitles: the last resort
+/// 111477: raw mkv/mp4 remux files, very large, no subtitles: last in line, and the source that takes over when the
+/// others only have a poor copy (see LOW_KBPS)
 fn res_a11(j: &Job) -> Found {
     let cfgs = util::b64_url(b"https://a.111477.xyz/::sort=file-desc::limit=5");
     let p = if j.tv { format!("series/{}:{}:{}", j.id.trim_start_matches("tv-"), j.s, j.e) } else { format!("movie/tmdb:{}", j.tmdb) };
     let resp = http::get(&format!("https://st.111477.xyz/config/{cfgs}/stream/{p}.json")).ua(CINE_AGENT).timeout(7.0).send();
     let v = resp.as_ref().map(|r| r.json()).unwrap_or(Value::Null);
-    let c: Vec<Cand> = v["streams"]
+    // the order to try: 1080p, 720p, then 4K (60 Mbps remuxes stutter over a home connection), then the rest; a file
+    // dubbed into another language (its title names no English) after those; smaller files first ("[a11 36.4 GB]")
+    let mut l: Vec<(u8, bool, f64, Cand)> = v["streams"]
         .as_array()
         .into_iter()
         .flatten()
@@ -342,9 +345,16 @@ fn res_a11(j: &Job) -> Found {
         .map(|s| {
             let t = vstr(alt(&[&s["title"], &s["name"]]));
             let q = ["2160", "1080", "720", "480"].iter().find(|q| t.contains(&format!("{q}p"))).unwrap_or(&"1080");
-            cand("a11", &format!("{q}p"), &vstr(&s["url"]), "")
+            let up = t.to_uppercase();
+            let dub = ["TELUGU", "TAMIL", "HINDI", "MALAYALAM", "KANNADA"].iter().any(|x| up.contains(x)) && !up.contains("ENG") && !up.contains("MULTI");
+            let gb = util::between(&t, "[a11 ", "]").split_whitespace().collect::<Vec<_>>();
+            let size = gb.first().and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0) * if gb.get(1) == Some(&"MB") { 0.001 } else { 1.0 };
+            let rank = match *q { "1080" => 0, "720" => 1, "2160" => 2, _ => 3 };
+            (rank, dub, size, cand("a11", &format!("{q}p"), &vstr(&s["url"]), ""))
         })
         .collect();
+    l.sort_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)).then(a.2.total_cmp(&b.2)));
+    let c: Vec<Cand> = l.into_iter().map(|x| x.3).collect();
     let w = if c.is_empty() { why(&resp) } else { String::new() };
     (c, Vec::new(), w)
 }
@@ -443,7 +453,9 @@ fn run_resolver(name: &str, j: &Job) -> Found {
 }
 
 /// HLS from these hosts hides its segments behind other extensions (.png, .jpg, .webp), which ffmpeg refuses otherwise
-const PICKY: &str = "demuxer-lavf-o=extension_picky=0";
+/// HLS only (other demuxers refuse the options): segments named .png and the like, and a segment the host turns
+/// down (429 when busy) asked again instead of skipped
+const PICKY: &str = "demuxer-lavf-o=extension_picky=0,seg_max_retry=3";
 
 /// `range`: only the first that many bytes (0 = all of it)
 fn fetch(url: &str, c: &Cand, range: u64) -> Result<http::Resp, String> {
@@ -467,7 +479,12 @@ fn first_media(pl: &str, base: &str) -> Option<String> {
 /// probes one stream all the way down to real video bytes, so a dead video server is found before the player opens:
 /// the master playlist, the variant mpv will play (the best one) and its first segment. Ok(playlist text) for HLS,
 /// Ok("") for a direct video file, Err(reason)
-fn probe(c: &Cand) -> Result<String, String> {
+/// a stream's video bitrate below this is a poor copy (blocky, smeared): one that works better is preferred
+const LOW_KBPS: u32 = 600;
+
+/// whether a stream plays: its playlist, the variant mpv will take and one of its segments answer. Ok((playlist,
+/// kbps)): the bitrate from that segment's size and length, when the host says its size
+fn probe(c: &Cand) -> Result<(String, Option<u32>), String> {
     let r = fetch(&c.url, c, 65536)?;
     if !r.ok() {
         return Err(why(&Ok(r)));
@@ -475,7 +492,7 @@ fn probe(c: &Cand) -> Result<String, String> {
     if !r.body.starts_with("#EXTM3U") {
         let head: String = r.body.chars().take(400).collect::<String>().to_lowercase();
         let bad = head.is_empty() || ["<html", "<!doctype", "error code", "\"error\""].iter().any(|m| head.contains(m));
-        return if bad { Err(why(&Ok(r))) } else { Ok(String::new()) };
+        return if bad { Err(why(&Ok(r))) } else { Ok((String::new(), None)) };
     }
     let master = r.body;
     let (vars, _) = crate::model::parse_master(&master, &c.url);
@@ -489,13 +506,29 @@ fn probe(c: &Cand) -> Result<String, String> {
         }
         None => (master.clone(), c.url.clone()),
     };
-    if let Some(seg) = first_media(&pl, &base) {
+    // a segment a third of the way in (the first are titles and dark scenes, smaller than the film), else the first
+    let mut kbps = None;
+    let segs: Vec<(f64, String)> = pl
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|w| w[0].starts_with("#EXTINF:") && !w[1].is_empty() && !w[1].starts_with('#'))
+        .map(|w| (util::between(w[0], "#EXTINF:", ",").trim().parse().unwrap_or(0.0), crate::model::resolve(&base, w[1])))
+        .collect();
+    let pick = segs.get(segs.len() / 3).filter(|_| !pl.contains("#EXT-X-MAP") && !pl.contains("#EXT-X-BYTERANGE"));
+    if let Some(seg) = pick.map(|x| x.1.clone()).or_else(|| first_media(&pl, &base)) {
         let r = fetch(&seg, c, 1024).map_err(|e| format!("video server: {e}"))?;
         if !r.ok() || r.body.is_empty() {
             return Err(format!("video server: {}", why(&Ok(r))));
         }
+        if let (Some((len, _)), Some(size)) = (pick, r.size) {
+            if *len > 1.0 && size > 1024 {
+                kbps = Some((size as f64 * 8.0 / len / 1000.0) as u32);
+            }
+        }
     }
-    Ok(master)
+    Ok((master, kbps))
 }
 
 fn links_of(c: &Cand, playlist: &str) -> Vec<(String, String)> {
@@ -519,6 +552,8 @@ fn opts_of(c: &Cand, playlist: &str) -> String {
 /// a stream that works is held back this long for a better-ranked source still being asked or probed (vidly answers
 /// in 0.3-0.7 s on most days; when it is slower, a working stream now beats waiting for it)
 const GRACE: std::time::Duration = std::time::Duration::from_millis(800);
+/// how long a poor copy (under LOW_KBPS) that works waits for a better stream
+const POOR_GRACE: std::time::Duration = std::time::Duration::from_millis(3000);
 /// streams on hosts that failed lately are probed after this, if nothing works by then
 const HELD_AFTER: std::time::Duration = std::time::Duration::from_millis(2500);
 /// the whole search gives up after this (a probe is at most three 6s requests)
@@ -526,7 +561,7 @@ const DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
 enum Ev {
     Res(usize, Found),
-    Probe(usize, Result<String, String>),
+    Probe(usize, Result<(String, Option<u32>), String>),
 }
 
 struct Gathered {
@@ -562,13 +597,15 @@ fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
     // (resolver index, stream), in arrival order; state: None = not probed yet / probing
     let mut cands: Vec<(usize, Cand)> = Vec::new();
     let mut state: Vec<Option<Result<String, String>>> = Vec::new();
+    let mut rate: Vec<Option<u32>> = Vec::new(); // kbps, when the probe could tell
     let mut held: Vec<usize> = Vec::new(); // hosts that failed lately: probed only when nothing else works
     let mut probing = 0usize;
     let mut seen = std::collections::HashSet::new();
     let (start, mut first_ok) = (Instant::now(), None::<Instant>);
-    // the best-ranked working stream, and whether a better-ranked one may still turn up
-    let best = |found: &[Option<Found>], cands: &[(usize, Cand)], state: &[Option<Result<String, String>>], held: &[usize]| {
-        let mut blocked = false;
+    // the best-ranked working stream that is not a poor copy, and whether a better-ranked one may still turn up; with
+    // only poor copies working, the best-ranked of those, held back while anything else is still being asked
+    let best = |found: &[Option<Found>], cands: &[(usize, Cand)], state: &[Option<Result<String, String>>], rate: &[Option<u32>], held: &[usize]| {
+        let (mut blocked, mut low) = (false, None);
         for (i, f) in found.iter().enumerate() {
             if f.is_none() {
                 blocked = true;
@@ -576,17 +613,21 @@ fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
             }
             for (k, _) in cands.iter().enumerate().filter(|(_, (r, _))| *r == i) {
                 match &state[k] {
-                    Some(Ok(_)) => return Some((k, blocked)),
+                    Some(Ok(_)) if rate[k].is_some_and(|r| r < LOW_KBPS) => low = low.or(Some(k)),
+                    Some(Ok(_)) => return Some((k, blocked, false)),
                     None if !held.contains(&k) => blocked = true,
                     _ => {}
                 }
             }
         }
-        None
+        // a host that failed lately may still have a good copy: worth asking before settling for a poor one
+        let held_left = held.iter().any(|&k| state[k].is_none());
+        low.map(|k| (k, blocked || held_left, true))
     };
     let won = loop {
-        if let Some((k, blocked)) = best(&found, &cands, &state, &held) {
-            let waited = first_ok.map(|t| t.elapsed() >= GRACE).unwrap_or(false);
+        if let Some((k, blocked, poor)) = best(&found, &cands, &state, &rate, &held) {
+            // a poor copy waits longer for a better one (the remux hosts answer in 1-3 s)
+            let waited = first_ok.map(|t| t.elapsed() >= if poor { POOR_GRACE } else { GRACE }).unwrap_or(false);
             if !blocked || waited || start.elapsed() >= DEADLINE {
                 break Some(k);
             }
@@ -614,6 +655,7 @@ fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
                     let k = cands.len();
                     cands.push((i, c.clone()));
                     state.push(None);
+                    rate.push(None);
                     if crate::miruro::host_dead(&crate::miruro::host_of(&c.url)) {
                         held.push(k);
                     } else {
@@ -626,14 +668,18 @@ fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
             Ok(Ev::Probe(k, r)) => {
                 probing -= 1;
                 match &r {
-                    Ok(_) => {
+                    Ok((_, kbps)) => {
                         first_ok.get_or_insert_with(Instant::now);
+                        rate[k] = *kbps;
+                        if std::env::var_os("ANI_CLI_PROBE_LOG").is_some() {
+                            eprintln!("probe {:.1}s {}: {}", start.elapsed().as_secs_f64(), cands[k].1.name, kbps.map(|x| format!("{x} kbps")).unwrap_or("? kbps".into()));
+                        }
                     }
                     // a source that just doesn't have this title is not a dead host
                     Err(e) if !e.ends_with("doesn't have it") => crate::miruro::dead_note(&crate::miruro::host_of(&cands[k].1.url)),
                     Err(_) => {}
                 }
-                state[k] = Some(r);
+                state[k] = Some(r.map(|x| x.0));
             }
             Err(_) => {}
         }

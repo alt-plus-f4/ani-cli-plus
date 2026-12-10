@@ -15,6 +15,8 @@ pub struct Resp {
     pub status: u16,
     pub body: String,
     pub url: String,
+    /// the whole file's size, also after a Range request (Content-Range, else Content-Length)
+    pub size: Option<u64>,
 }
 
 impl Resp {
@@ -75,6 +77,7 @@ impl Req {
         };
         let status = resp.status();
         let url = resp.get_url().to_string();
+        let size = resp.header("Content-Range").and_then(|r| r.rsplit('/').next()?.trim().parse().ok()).or_else(|| resp.header("Content-Length")?.trim().parse().ok());
         let mut buf = Vec::new();
         let reader = resp.into_reader();
         let read = match limit {
@@ -84,7 +87,7 @@ impl Req {
         if read.is_err() && buf.is_empty() {
             return Err("connection dropped".into());
         }
-        Ok(Resp { status, body: String::from_utf8_lossy(&buf).into_owned(), url })
+        Ok(Resp { status, body: String::from_utf8_lossy(&buf).into_owned(), url, size })
     }
 
     pub fn send(self) -> Result<Resp, String> {

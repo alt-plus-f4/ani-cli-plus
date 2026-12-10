@@ -31,8 +31,11 @@ pub struct Config {
     pub cine_api: String,
     pub solis_api: String,
     pub resolvers: Vec<String>,
-    /// English subtitles from subs2.wing.st for movies and series (ANI_CLI_WING_SUBS=0 turns it off)
+    /// subtitles from subs2.wing.st for movies and series (ANI_CLI_WING_SUBS=0 turns it off)
     pub wing_subs: bool,
+    /// subtitle languages for movies and series, first = shown at start (ANI_CLI_SUB_LANGS="en,bg"); the rest are
+    /// extra tracks to switch to in the player
+    pub sub_langs: Vec<String>,
     pub letterboxd_user: String,
     pub mal_client_id: String,
     pub mal_client_secret: String,
@@ -160,8 +163,12 @@ pub fn init(provider: Option<String>, mal_fresh: bool) {
         miruro_base: var_or("ANI_CLI_MIRURO_URL", "https://barelystarted.miruro.tv"),
         cine_api: var_or("ANI_CLI_CINEMETA_URL", "https://v3-cinemeta.strem.io"),
         solis_api: var_or("ANI_CLI_SOLIS_URL", "https://solis-api.vercel.app"),
-        resolvers: var_or("ANI_CLI_CINE_RESOLVERS", "cno vix solis a11").split_whitespace().map(str::to_string).collect(),
+        resolvers: var_or("ANI_CLI_CINE_RESOLVERS", "vidly cno vix solis a11").split_whitespace().map(str::to_string).collect(),
         wing_subs: var_or("ANI_CLI_WING_SUBS", "1") != "0",
+        sub_langs: {
+            let l: Vec<String> = var_or("ANI_CLI_SUB_LANGS", "en").split([',', ' ']).map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()).collect();
+            if l.is_empty() { vec!["en".into()] } else { l }
+        },
         letterboxd_user: var_or("ANI_CLI_LETTERBOXD_USER", ""),
         mal_client_id: var_or("ANI_CLI_MAL_CLIENT_ID", ""),
         mal_client_secret: var_or("ANI_CLI_MAL_CLIENT_SECRET", ""),

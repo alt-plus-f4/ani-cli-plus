@@ -189,31 +189,61 @@ fn try_stream(c: &mut Ctx, ep: &str) -> Result<(Stream, String), String> {
     Ok((s, link))
 }
 
-/// downloads the first subtitle candidate (in order) that answers with a real subtitle file, at most 6 at once.
-/// The player adds it as soon as `<load>.sub` names it (an empty file means none)
-fn fetch_subs(load: &Path, cands: &[SubCand], referer: &str) {
-    let list: Vec<SubCand> = cands.iter().filter(|c| !c.url.is_empty()).take(6).cloned().collect();
-    let got: Vec<Option<String>> = std::thread::scope(|s| {
-        let h: Vec<_> = list
+/// how many candidates of one language are tried at once (the first in order that is a real file wins)
+const SUB_TRIES: usize = 4;
+
+/// one subtitle per wanted language (ANI_CLI_SUB_LANGS, in that order): of each language's candidates the first
+/// that answers with a real subtitle file. Every download runs at once. (lang, body)
+fn pick_subs(cands: &[SubCand], referer: &str) -> Vec<(String, String)> {
+    let langs = &cfg().sub_langs;
+    // each language's candidates, in order
+    let by_lang: Vec<Vec<&SubCand>> = langs.iter().map(|l| cands.iter().filter(|c| !c.url.is_empty() && c.lang2() == *l).collect()).collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    // rounds: the next SUB_TRIES of every language that has none yet (a dead host must not cost a language its subtitles)
+    for round in 0..3 {
+        let list: Vec<(usize, &SubCand)> = by_lang
             .iter()
             .enumerate()
-            .map(|(i, c)| {
-                s.spawn(move || {
-                    let r = crate::http::get(&c.url).header("Origin", &c.origin).referer(if c.referer.is_empty() { referer } else { &c.referer }).timeout(8.0).send().ok()?;
-                    if !r.ok() || !r.body.contains("-->") {
-                        return None;
-                    }
-                    let mut p = load.as_os_str().to_owned();
-                    p.push(format!(".{}.{}", i + 1, sub_ext(&r.body)));
-                    std::fs::write(&p, &r.body).ok()?;
-                    Some(PathBuf::from(p).to_string_lossy().to_string())
-                })
-            })
+            .filter(|(k, _)| !out.iter().any(|(l, _)| *l == langs[*k]))
+            .flat_map(|(k, v)| v.iter().skip(round * SUB_TRIES).take(SUB_TRIES).map(move |c| (k, *c)))
             .collect();
-        h.into_iter().map(|x| x.join().ok().flatten()).collect()
-    });
-    let chosen = got.into_iter().flatten().next().unwrap_or_default();
-    write_atomic(&with_ext(load, ".sub"), &chosen);
+        if list.is_empty() {
+            break;
+        }
+        let got: Vec<Option<String>> = std::thread::scope(|s| {
+            let h: Vec<_> = list
+                .iter()
+                .map(|(_, c)| {
+                    s.spawn(move || {
+                        let r = crate::http::get(&c.url).header("Origin", &c.origin).referer(if c.referer.is_empty() { referer } else { &c.referer }).timeout(8.0).send().ok()?;
+                        (r.ok() && r.body.contains("-->")).then_some(r.body)
+                    })
+                })
+                .collect();
+            h.into_iter().map(|x| x.join().ok().flatten()).collect()
+        });
+        for ((k, _), body) in list.iter().zip(got) {
+            if let Some(b) = body.filter(|_| !out.iter().any(|(l, _)| *l == langs[*k])) {
+                out.push((langs[*k].clone(), b));
+            }
+        }
+    }
+    out.sort_by_key(|(l, _)| langs.iter().position(|x| x == l));
+    out
+}
+
+/// fetches the subtitles (pick_subs) next to `load`. The player adds them as soon as `<load>.sub` lists them, one
+/// "path<TAB>lang" a line, the first shown at start (an empty file means none)
+fn fetch_subs(load: &Path, cands: &[SubCand], referer: &str) {
+    let mut lines = Vec::new();
+    for (l, body) in pick_subs(cands, referer) {
+        let mut p = load.as_os_str().to_owned();
+        p.push(format!(".{l}.{}", sub_ext(&body)));
+        if std::fs::write(&p, &body).is_ok() {
+            lines.push(format!("{}\t{l}", PathBuf::from(p).to_string_lossy()));
+        }
+    }
+    write_atomic(&with_ext(load, ".sub"), &lines.join("\n"));
 }
 
 /// the file extension a subtitle body calls for: players pick the parser by it (wing.st and others serve SRT)
@@ -251,7 +281,7 @@ fn watch_state(c: &Ctx, ep: &str, s: &Stream, report: &Path, load: Option<&Path>
     json!({
         "id": c.id, "title": c.title, "ep": ep, "mode": c.mode, "quality": c.quality, "player": c.player, "no_detach": c.no_detach,
         "mal_id": s.mal_id, "report": report, "load": load, "pid": pid, "referer": s.referer,
-        "subs": s.sub_cands.iter().map(|x| json!({ "origin": x.origin, "referer": x.referer, "url": x.url })).collect::<Vec<_>>(),
+        "subs": s.sub_cands.iter().map(|x| json!({ "origin": x.origin, "referer": x.referer, "url": x.url, "lang": x.lang })).collect::<Vec<_>>(),
         "sub": s.sub,
     })
 }
@@ -300,8 +330,15 @@ pub fn play_episode(c: &mut Ctx, ep: &str, wait: bool) {
         load = Some(lf);
     }
 
-    let (s, link) = get_stream(c, ep);
+    let (s, mut link) = get_stream(c, ep);
     let start_s = start.map(|x| x.to_string()).unwrap_or_default();
+    // mpv plays the cut-down master (only the renditions it will use: far fewer requests before the first frame)
+    if mpv && !s.hls.is_empty() && s.links.first().is_some_and(|l| l.1 == link) {
+        let p = load.as_ref().map(|lf| with_ext(lf, ".m3u8")).unwrap_or_else(|| run.join(format!("{tag}.m3u8")));
+        if std::fs::write(&p, &s.hls).is_ok() {
+            link = p.to_string_lossy().to_string();
+        }
+    }
 
     if let Some(lf) = &load {
         let mut body = format!("link={link}\nreferrer={}\nhdr={}\naudio={}\nstart={start_s}\nua={}\nopts={}\nnote={}\n", s.referer, s.hdr, s.audio, s.ua, s.opts, s.note);
@@ -461,7 +498,7 @@ pub fn watcher(state_file: &Path) -> ! {
     if let Some(lf) = st["load"].as_str() {
         let s = Stream {
             sub: util::vstr(&st["sub"]),
-            sub_cands: st["subs"].as_array().into_iter().flatten().map(|x| SubCand { origin: util::vstr(&x["origin"]), referer: util::vstr(&x["referer"]), url: util::vstr(&x["url"]) }).collect(),
+            sub_cands: st["subs"].as_array().into_iter().flatten().map(|x| SubCand { origin: util::vstr(&x["origin"]), referer: util::vstr(&x["referer"]), url: util::vstr(&x["url"]), lang: util::vstr(&x["lang"]) }).collect(),
             ..Default::default()
         };
         fetch_subs(Path::new(lf), &sub_list(&s), st["referer"].as_str().unwrap_or(""));
@@ -481,15 +518,17 @@ fn after_play(st: &Value) {
     let report = PathBuf::from(s("report"));
     if let Some(lf) = st["load"].as_str() {
         let lf = Path::new(lf);
-        for e in [".skip", ".sub"] {
+        // the subtitle files `.sub` lists, then the lists themselves
+        for l in util::lines(&with_ext(lf, ".sub")) {
+            let p = l.split('\t').next().unwrap_or("");
+            if !p.is_empty() && p.starts_with(&*lf.to_string_lossy()) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        for e in [".skip", ".sub", ".m3u8"] {
             let _ = std::fs::remove_file(with_ext(lf, e));
         }
         let _ = std::fs::remove_file(lf);
-        for i in 1..=6 {
-            for ext in ["vtt", "srt"] {
-                let _ = std::fs::remove_file(with_ext(lf, &format!(".{i}.{ext}")));
-            }
-        }
     }
     let Some(r) = util::read(&report) else { return };
     let _ = std::fs::remove_file(&report);
@@ -601,16 +640,12 @@ fn download_base(c: &Ctx, ep: &str) -> PathBuf {
     show.join(file_safe(&format!("{} - Episode {ep:0>width$}", c.title)))
 }
 
-/// the first subtitle that answers with a real file, saved next to the video so players pick it up by itself
+/// one subtitle per wanted language, saved next to the video so players pick them up by themselves: the first
+/// language as "<name>.srt", the others as "<name>.<lang>.srt"
 fn download_subs(base: &Path, s: &Stream) {
-    for c in sub_list(s).iter().filter(|c| !c.url.is_empty()).take(6) {
-        let r = crate::http::get(&c.url).header("Origin", &c.origin).referer(if c.referer.is_empty() { &s.referer } else { &c.referer }).timeout(10.0).send();
-        if let Ok(r) = r {
-            if r.ok() && r.body.contains("-->") {
-                let _ = std::fs::write(with_ext(base, &format!(".{}", sub_ext(&r.body))), &r.body);
-                return;
-            }
-        }
+    for (i, (l, body)) in pick_subs(&sub_list(s), &s.referer).into_iter().enumerate() {
+        let ext = if i == 0 { format!(".{}", sub_ext(&body)) } else { format!(".{l}.{}", sub_ext(&body)) };
+        let _ = std::fs::write(with_ext(base, &ext), &body);
     }
 }
 

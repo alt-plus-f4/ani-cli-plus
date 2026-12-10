@@ -2,7 +2,9 @@
 --   * frosted panel: vertical gradient, lit rim, soft shadow; timeline with knob, times, hover tooltip, AniSkip marks
 --   * -10s / play / +10s, volume, subtitle settings popover, speed, fullscreen
 --   * traffic lights + a top bar like design A (show, episode title, meta); everything fades in on mouse move, out when idle
---   * subtitle settings (track, size, delay, position, background) persist in ~/.local/state/ani-cli/mpv-subs.conf
+--   * menus styled like cinejoy's (Mantle panels, 40 px rows, a green check): Subtitles, Subtitle style, Source, Settings,
+--     Keyboard shortcuts, the Auto skip dropdown; subtitle settings persist in ~/.local/state/ani-cli/mpv-subs.conf
+--   * auto sync to audio: ffmpeg + alass line the subtitle track up with the speech (start_sync)
 -- ASS cannot blur what is behind it, so the glass is a frosted gradient, a lit rim and a shadow, not a real backdrop blur.
 -- Clicks are captured only over the panel, so the window can still be dragged anywhere else.
 
@@ -33,13 +35,17 @@ local cursor_hidden = nil
 local load_anim, load_text, load_since = 0, "Loading episode…", nil
 local bar_anim, bar_since = 0, nil -- the loading bar while seeking / buffering
 local amul, yoff, anim, pop_anim, last_tick, appearing, ub = 1, 0, 0, 0, nil, false, 1 -- animation state; ub = unscaled ui unit
-local dragging, hover, binding_on, popup = nil, nil, false, opts.pop == "1" or opts.pop == "2" or opts.pop == "3"
+-- which popover is open (for screenshots: pop=1 subtitles, 2 shortcuts, 3 the Auto skip dropdown, 4 subtitle style,
+-- 5 settings, 6 sources)
+local POPS = { "subs", "keys", "skip", "style", "set", "src" }
+local dragging, hover, binding_on, popup = nil, nil, false, POPS[tonumber(opts.pop) or 0] ~= nil
 local dbl_on = false -- the double-click swallow binding (update_binding)
--- which popover is open (for screenshots: pop=2 opens the shortcuts one, pop=3 the Auto skip dropdown)
-local pop_kind = opts.pop == "2" and "keys" or opts.pop == "3" and "skip" or "subs"
+local wheel_on, typing_on = false, false -- the track-list wheel and the search field's typing bindings
+local pop_kind = POPS[tonumber(opts.pop) or 0] or "subs"
 local w, h, u = 1280, 720, 1
 local g, hits, lines = {}, {}, {}
 local lifted = 0
+local sync_check = nil -- when tick last looked whether auto sync has a new track to do
 
 local ranges, ranges_src = {}, nil
 local function parse_ranges(str)
@@ -71,13 +77,15 @@ local state_file = (os.getenv("HOME") or "") .. "/.local/state/ani-cli/mpv-subs.
 -- mpv has one colour for both the shadow and the box (sub-shadow-color is an alias of sub-back-color), so it follows
 -- whichever is in use: a dark translucent shadow, or the Mocha mantle box at the chosen opacity
 local sub_bg = 0
+-- auto sync to audio (see start_sync): on/off is remembered; key = the file and track it last ran for
+local sync = { on = false, key = nil, state = nil, delay = nil }
 local function save_subs()
     local f = io.open(state_file, "w")
     if not f then return end
-    f:write(string.format("scale=%.2f\npos=%d\nbg=%d\ncolor=%s\noutline=%.2f\nshadow=%.1f\nbars=%s\n", mp.get_property_number("sub-scale") or 1,
+    f:write(string.format("scale=%.2f\npos=%d\nbg=%d\ncolor=%s\noutline=%.2f\nshadow=%.1f\nbars=%s\nautosync=%d\n", mp.get_property_number("sub-scale") or 1,
         mp.get_property_number("sub-pos") or 100, sub_bg, (mp.get_property("sub-color") or "#cdd6f4"):sub(-6):lower(),
         mp.get_property_number("sub-outline-size") or 1.65, mp.get_property_number("sub-shadow-offset") or 0,
-        (mp.get_property("background-color") or "#1e1e2e"):sub(-6):lower()))
+        (mp.get_property("background-color") or "#1e1e2e"):sub(-6):lower(), sync.on and 1 or 0))
     f:close()
 end
 local function set_bg(pct)
@@ -102,7 +110,8 @@ do
             elseif k == "outline" then mp.set_property_number("sub-outline-size", tonumber(v))
             elseif k == "shadow" then mp.set_property_number("sub-shadow-offset", tonumber(v))
             elseif k == "color" and #v == 6 then mp.set_property("sub-color", "#" .. v)
-            elseif k == "bars" and #v == 6 then mp.set_property("background-color", "#" .. v) end
+            elseif k == "bars" and #v == 6 then mp.set_property("background-color", "#" .. v)
+            elseif k == "autosync" then sync.on = v == "1" end
         end
         f:close()
     end
@@ -219,7 +228,7 @@ end
 -- each segment is a filled quad plus a dot at every joint, so corners and ends come out round
 local function stroke(cx, cy, size, color, pts, sw)
     local k = size / 24
-    local wd = (sw or 2) * k / 2
+    local wd = (sw or 1.5) * k / 2 -- 1.5 on the 24 grid: about 1.5 px lines, like the design's icons
     local function P(i) return cx + (pts[i][1] - 12) * k, cy + (pts[i][2] - 12) * k end
     for i = 1, #pts do
         local x1, y1 = P(i)
@@ -315,106 +324,547 @@ local function sub_tracks()
                 local base = LANG[t.lang:sub(1, 2):lower()] or t.lang
                 name = (name and name ~= base and name:lower() ~= t.lang:lower()) and (base .. " · " .. name) or base
             end
-            out[#out + 1] = { id = t.id, name = name or ("Track " .. t.id), selected = t.selected }
+            -- the menu's chip (language code) and tag (what kind of track it is)
+            local tl = (t.title or ""):lower()
+            local tag = t.forced and "forced" or ((tl:find("sdh") or tl:find("hearing") or tl:find("%f[%a]cc%f[%A]")) and "SDH")
+                or (not t.external and "built in") or ""
+            out[#out + 1] = { id = t.id, name = name or ("Track " .. t.id), selected = t.selected,
+                code = t.lang and t.lang:sub(1, 3):upper() or "—", tag = tag }
         end
     end
     return out
 end
 
--- settings + shortcuts popover (only with ani.lua): the auto switches, then a cheat-sheet of the keys
+-- ---------------------------------------------------------------- auto sync to audio
+-- alass (github.com/kaegi/alass) lines a subtitle up with the speech it hears. Five minutes of audio from where you are
+-- is enough: ffmpeg fetches that stretch (with the stream's own headers), alass finds the one offset that fits it best
+-- (--no-split) and that becomes sub-delay. It runs once per subtitle track; without alass the switch says how to get it
+local function find_bin(names)
+    local dirs = {}
+    for d in (os.getenv("PATH") or ""):gmatch("[^:]+") do dirs[#dirs + 1] = d end
+    for _, d in ipairs({ "/opt/homebrew/bin", "/usr/local/bin", (os.getenv("HOME") or "") .. "/.cargo/bin" }) do dirs[#dirs + 1] = d end
+    for _, n in ipairs(names) do
+        for _, d in ipairs(dirs) do
+            local f = io.open(d .. "/" .. n, "r")
+            if f then f:close(); return d .. "/" .. n end
+        end
+    end
+end
+local function read_file(p)
+    local f = p and io.open(p, "r")
+    if not f then return nil end
+    local s = f:read("*a")
+    f:close()
+    return s
+end
+local function secs(t)
+    local hh, mm, ss = t:match("^(%d+):(%d+):([%d%.,]+)$")
+    if not hh then hh, mm, ss = "0", t:match("^(%d+):([%d%.,]+)$") end
+    if not mm then return nil end
+    return tonumber(hh) * 3600 + tonumber(mm) * 60 + (tonumber((ss:gsub(",", "."))) or 0)
+end
+-- start and end of every line of an SRT / WebVTT / ASS file, in order
+local function cues(text)
+    local out = {}
+    for a, b in (text or ""):gmatch("([%d:]+[,%.]%d+)%s*%-%->%s*([%d:]+[,%.]%d+)") do
+        local s, e = secs(a), secs(b)
+        if s and e then out[#out + 1] = { s, e } end
+    end
+    if #out == 0 then
+        for a, b in (text or ""):gmatch("\nDialogue:%s*[^,]*,([%d:%.]+),([%d:%.]+),") do
+            local s, e = secs(a), secs(b)
+            if s and e then out[#out + 1] = { s, e } end
+        end
+    end
+    table.sort(out, function(p, q) return p[1] < q[1] end)
+    return out
+end
+local function srt_time(t)
+    local ms = math.floor(math.max(0, t) * 1000 + 0.5)
+    return string.format("%02d:%02d:%02d,%03d", math.floor(ms / 3600000), math.floor(ms / 60000) % 60, math.floor(ms / 1000) % 60, ms % 1000)
+end
+local function sel_track(kind)
+    for _, t in ipairs(mp.get_property_native("track-list") or {}) do
+        if t.type == kind and t.selected then return t end
+    end
+end
+local function forget_auto_delay()
+    -- the delay auto sync set goes when it no longer applies (another track, sync off); one you changed by hand stays
+    if sync.delay and math.abs((mp.get_property_number("sub-delay") or 0) - sync.delay) < 0.05 then mp.set_property_number("sub-delay", 0) end
+    sync.delay = nil
+end
+local function start_sync()
+    local t = sel_track("sub")
+    local pos = mp.get_property_number("time-pos")
+    if not t or not pos then return end
+    local key = (mp.get_property("path") or "") .. "#" .. t.id
+    if sync.key == key then return end
+    sync.key = key
+    forget_auto_delay()
+    local ff, alass = find_bin({ "ffmpeg" }), find_bin({ "alass-cli", "alass" })
+    if not ff or not alass then sync.state = "missing"; return end
+    if (t.codec or ""):find("pgs") or (t.codec or ""):find("dvd") or (t.codec or ""):find("dvb") then sync.state = "image"; return end
+    local ext = t.external and t["external-filename"]
+    if not ext and not t["ff-index"] then sync.state = "failed"; return end
+    local dur = mp.get_property_number("duration") or 0
+    local span, from = 300, pos
+    if dur > 0 then span = math.min(span, dur); from = math.max(0, math.min(pos, dur - span)) end
+    local base = string.format("%s/ani-sync-%d-%d", (os.getenv("TMPDIR") or "/tmp"):gsub("/$", ""), mp.get_property_number("pid") or 0, os.time())
+    local wav, emb, inc, out = base .. ".wav", base .. ".emb.srt", base .. ".in.srt", base .. ".out.srt"
+    sync.state = "running"
+    local args = { ff, "-nostdin", "-v", "error", "-y" }
+    local function add(...) for _, v in ipairs({ ... }) do args[#args + 1] = tostring(v) end end
+    local function input(url)
+        if url:find("^https?://") then
+            local ua, ref = mp.get_property("user-agent") or "", mp.get_property("referrer") or ""
+            if ua ~= "" then add("-user_agent", ua) end
+            if ref ~= "" then add("-referer", ref) end
+            local hdr = mp.get_property_native("http-header-fields") or {}
+            if #hdr > 0 then add("-headers", table.concat(hdr, "\r\n") .. "\r\n") end
+            if url:find("%.m3u8") then add("-extension_picky", "0") end -- some hosts name their segments .png
+        end
+        add("-ss", string.format("%.2f", from), "-i", url)
+    end
+    input(mp.get_property("stream-open-filename") or mp.get_property("path") or "")
+    local a, amap = sel_track("audio"), "0:a:0?"
+    if a and a.external and a["external-filename"] then input(a["external-filename"]); amap = "1:a:0"
+    elseif a and a["ff-index"] then amap = "0:" .. a["ff-index"] end
+    add("-t", span, "-map", amap, "-ac", "1", "-ar", "16000", wav)
+    if not ext then add("-t", span, "-map", "0:" .. t["ff-index"], "-c:s", "srt", emb) end
+    local function fail() if sync.key == key then sync.state = "failed" end end
+    mp.command_native_async({ name = "subprocess", args = args, playback_only = false, capture_stderr = true }, function(ok, r)
+        local list = {}
+        if ext then
+            for _, c in ipairs(cues(read_file(ext))) do
+                if c[1] >= from and c[1] <= from + span then list[#list + 1] = { c[1] - from, c[2] - from } end
+            end
+        else
+            -- lines already up when the stretch starts come out cut at 0:00: they say nothing about the timing
+            for _, c in ipairs(cues(read_file(emb))) do if c[1] > 0.05 then list[#list + 1] = c end end
+        end
+        os.remove(emb)
+        -- caption files often repeat a line (one cue per row of text): once is enough
+        local uniq = {}
+        for _, c in ipairs(list) do
+            local prev = uniq[#uniq]
+            if not prev or prev[1] ~= c[1] or prev[2] ~= c[2] then uniq[#uniq + 1] = c end
+        end
+        list = uniq
+        if sync.key ~= key or not ok or (r and r.status ~= 0) or #list < 4 then os.remove(wav); return fail() end
+        local f = io.open(inc, "w")
+        if not f then os.remove(wav); return fail() end
+        for i, c in ipairs(list) do f:write(string.format("%d\n%s --> %s\n.\n\n", i, srt_time(c[1]), srt_time(c[2]))) end
+        f:close()
+        mp.command_native_async({ name = "subprocess", args = { alass, "--no-split", "--disable-fps-guessing", wav, inc, out },
+            playback_only = false, capture_stdout = true, capture_stderr = true }, function(ok2, r2)
+            local got = cues(read_file(out))
+            os.remove(wav); os.remove(inc); os.remove(out)
+            if sync.key ~= key or not sync.on then return end
+            if not ok2 or (r2 and r2.status ~= 0) or #got == 0 then return fail() end
+            -- the shift of the middle line (every line moves the same with --no-split; the middle one is never clipped at 0)
+            local i = math.max(1, math.floor(math.min(#got, #list) / 2))
+            local d = got[i][1] - list[i][1]
+            if math.abs(d) > 60 then return fail() end
+            d = math.floor(d * 10 + 0.5) / 10 -- the delay buttons step by 0.1 s
+            sync.state, sync.delay = "done", d
+            mp.set_property_number("sub-delay", d)
+        end)
+    end)
+end
+local function set_autosync(on)
+    sync.on = on
+    if not on then forget_auto_delay() end
+    sync.key, sync.state = nil, nil
+    if on and not find_bin({ "alass-cli", "alass" }) then sync.state = "missing" end
+    save_subs()
+end
+local function sync_note()
+    local s = sync.on and sync.state
+    if s == "running" then return "Listening to the audio…"
+    elseif s == "missing" then return "Needs alass: brew install alass"
+    elseif s == "image" then return "Picture subtitles can't be synced"
+    elseif s == "failed" then return "Couldn't line this track up"
+    elseif s == "done" then
+        return math.abs(sync.delay) < 0.05 and "Already in step with the speech" or string.format("Moved %+.1f s to match the speech", sync.delay)
+    end
+    return "Lines each subtitle up with the speech"
+end
+local function delay_text()
+    local d = mp.get_property_number("sub-delay") or 0
+    local v = string.format("%+.1f s", d)
+    if sync.on and sync.state == "running" then return "Syncing…" end
+    if sync.on and sync.state == "done" then return "Auto · " .. (math.abs(d) < 0.05 and "0.0 s" or v) end
+    return math.abs(d) < 0.05 and "In sync" or v
+end
+
+-- ---------------------------------------------------------------- menus
+-- the menus are drawn like cinejoy's: a Mantle panel (12 px corners, a faint rim), a header over a divider, then
+-- 40 px rows that light up under the mouse; the chosen row ends in a green check. Sizes are design px times u
+local search = { text = "", focus = false }
+local track_scroll = 0
 local KEYS = {
     { "Next episode", "n" }, { "Previous episode", "b" }, { "Skip opening / recap", "o" }, { "Skip ending", "e" },
-    { "Forward / back 85 s", "shift + ← →" }, { "Seek 5 s", "← →" }, { "Subtitle settings", "c" }, { "Next source", "S" },
-    { "Pause", "space" }, { "Mute", "m" }, { "Fullscreen", "f" },
+    { "Forward / back 85 s", "shift ← →" }, { "Seek 5 s", "← →" }, { "Subtitles", "c" }, { "Next source", "S" },
+    { "Pause", "space" }, { "Mute", "m" }, { "Fullscreen", "f" }, { "This list", "h" },
 }
-local function draw_keys()
-    local row, krow, pw = 36 * u, 29 * u, 372 * u
-    local ph = 66 * u + 3 * row + 14 * u + 28 * u + #KEYS * krow + 14 * u
-    local x = g.pop.right - pw
-    local y = g.pop.bottom - ph
+local function ulen(s) return select(2, s:gsub("[^\128-\191]", "")) end
+local function fit(str, maxw, size)
+    local n = math.max(4, math.floor(maxw / (size * 0.5))) -- Nunito averages about half an em a character
+    if ulen(str) > n then return str:sub(1, n - 1) .. "…" end
+    return str
+end
+local function panel(x, y, pw, ph)
     add_hit("pop", "rect", x, y, pw, ph)
-    glass(x, y, pw, ph, 18 * u)
-    label("Settings", x + 24 * u, y + 28 * u, 17 * u, C.text, 0, 4, true)
-    local cy = y + 56 * u
-    local function toggle(id, name, key, on)
-        label(name, x + 24 * u, cy + row / 2, 15 * u, C.sub, 0, 4, false)
-        local sx, sy, sw, sh = x + pw - 24 * u - 48 * u, cy + row / 2 - 13 * u, 48 * u, 26 * u
-        shape(rrect(sx, sy, sw, sh, sh / 2), { on and C.mauve or C.overlay, on and 0 or 70 })
-        shape(circle(on and sx + sw - sh / 2 or sx + sh / 2, sy + sh / 2, sh / 2 - 3 * u), { "ffffff", 0 })
-        add_hit(id, "rect", x + 10 * u, cy, pw - 20 * u, row)
-        label(key, sx - 14 * u, cy + row / 2, 12 * u, C.overlay, 0, 6, true)
-        cy = cy + row
+    shape(rrect(x + 2 * u, y + 12 * u, pw - 4 * u, ph, 12 * u), { "000000", 140 }, nil, 0, 18 * u)
+    shape(rrect(x, y, pw, ph, 12 * u), { C.mantle, 24 }, { C.text, 234 }, 1 * u)
+end
+local function hline(x, y, lw) shape(rrect(x, y, lw, math.max(1, 1 * u), 0), { C.text, 232 }) end
+-- the header: a back arrow on sub-pages, the title, an action on the right ("Style ›" or a close cross), a divider
+local function header(x, y, pw, title, back, link, link_id)
+    local tx = x + 16 * u
+    if back then
+        local id = "page:" .. back
+        local hot = hover == id
+        add_hit(id, "rect", x + 6 * u, y + 6 * u, 32 * u, 34 * u)
+        if hot then shape(rrect(x + 8 * u, y + 9 * u, 28 * u, 28 * u, 6 * u), { C.text, 238 }) end
+        stroke(x + 22 * u, y + 23 * u, 18 * u, hot and C.text or C.sub, { { 14.5, 5.5 }, { 8, 12 }, { 14.5, 18.5 } }, 2.1)
+        tx = x + 42 * u
     end
-    toggle("auto_skip", "Auto skip openings & endings", "a", mp.get_property_native("user-data/ani/auto_skip"))
-    toggle("auto_next", "Auto next episode", "N", mp.get_property_native("user-data/ani/auto_next"))
-    toggle("skip_filler", "Skip filler episodes", "F", mp.get_property_native("user-data/ani/skip_filler"))
-    shape(string.format("m %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f", x + 24 * u, cy + 5 * u, x + pw - 24 * u, cy + 5 * u, x + pw - 24 * u, cy + 6 * u, x + 24 * u, cy + 6 * u),
-        { C.text, 228 })
-    cy = cy + 14 * u
-    label("Shortcuts", x + 24 * u, cy + 8 * u, 13 * u, C.overlay, 0, 4, true)
-    cy = cy + 28 * u
+    label(title, tx, y + 23 * u, 15 * u, C.text, 0, 4, true)
+    local rx = x + pw - 16 * u
+    if link then
+        local hot = hover == link_id
+        local lw = (ulen(link) * 13 * 0.6 + 26) * u
+        add_hit(link_id, "rect", rx - lw - 6 * u, y + 8 * u, lw + 12 * u, 30 * u)
+        if hot then shape(rrect(rx - lw - 6 * u, y + 9 * u, lw + 12 * u, 28 * u, 6 * u), { C.text, 238 }) end
+        label(link, rx - 14 * u, y + 23 * u, 13 * u, hot and C.text or C.sub, 0, 6, false)
+        stroke(rx - 5 * u, y + 23 * u, 14 * u, hot and C.text or C.sub, { { 9, 5 }, { 16, 12 }, { 9, 19 } }, 2.2)
+    else
+        local hot = hover == "close"
+        add_hit("close", "rect", rx - 26 * u, y + 8 * u, 32 * u, 30 * u)
+        if hot then shape(rrect(rx - 24 * u, y + 9 * u, 28 * u, 28 * u, 6 * u), { C.text, 238 }) end
+        local c = hot and C.text or C.overlay
+        stroke(rx - 10 * u, y + 23 * u, 16 * u, c, { { 6, 6 }, { 18, 18 } }, 2.1)
+        stroke(rx - 10 * u, y + 23 * u, 16 * u, c, { { 18, 6 }, { 6, 18 } }, 2.1)
+    end
+    hline(x, y + 46 * u, pw)
+end
+local function row_hit(id, x, y, rw, rh)
+    if hover == id then shape(rrect(x, y, rw, rh, 8 * u), { C.text, 240 }) end
+    add_hit(id, "rect", x, y, rw, rh)
+end
+local function check(cx, cy)
+    shape(circle(cx, cy, 9 * u), { C.green, 0 })
+    stroke(cx, cy, 18 * u, C.crust, { { 7, 12.5 }, { 10.5, 16 }, { 17, 8.5 } }, 2.4)
+end
+local function toggle_sw(rx, cy, on)
+    local sw, sh = 36 * u, 20 * u
+    local sx = rx - sw
+    shape(rrect(sx, cy - sh / 2, sw, sh, sh / 2), { on and C.mauve or "45475a", 0 })
+    shape(circle(on and sx + sw - sh / 2 or sx + sh / 2, cy, sh / 2 - 3 * u), { on and C.crust or C.text, 0 })
+end
+-- a Surface0 chip (key caps, language codes, quality); x is its left edge (anchor 4) or right edge (6); returns its width
+local function chip(str, x, cy, anchor, fg, size, minw)
+    size = size or 11.5
+    local cw = math.max(minw or 0, (ulen(str) * size * 0.62 + 14) * u)
+    local x0 = anchor == 6 and x - cw or x
+    shape(rrect(x0, cy - 10 * u, cw, 20 * u, 6 * u), { C.surface, 0 })
+    label(str, x0 + cw / 2, cy, size * u, fg or C.text, 0, 5, true)
+    return cw
+end
+local function anchor_right(pw, ph) return g.pop.right - pw, g.pop.bottom - ph end
+local function anchor_on(cx, pw, ph) return math.max(g.x0, math.min(w - g.x0 - pw, (cx or w / 2) - pw / 2)), g.pop.bottom - ph end
+
+-- Subtitles: Off, the delay (opens the style page), the auto sync switch, a search over the languages when there are
+-- many, then the tracks
+local function draw_subs()
+    local all = sub_tracks()
+    local tracks = all
+    if search.text ~= "" then
+        tracks = {}
+        local q = search.text:lower()
+        for _, t in ipairs(all) do
+            if t.name:lower():find(q, 1, true) or t.code:lower():find(q, 1, true) then tracks[#tracks + 1] = t end
+        end
+    end
+    local pw, R = 344 * u, 40 * u
+    local with_search = #all > 5
+    local fixed = 46 * u + 6 * u + 2 * R + 54 * u + (with_search and 44 * u or 0) + 36 * u
+    local rows = math.max(0, math.min(#tracks, math.floor((g.pop.bottom - 14 * u - fixed) / R)))
+    track_scroll = math.max(0, math.min(track_scroll, #tracks - rows))
+    local ph = fixed + math.max(rows, #tracks == 0 and 1 or 0) * R
+    local x, y = anchor_right(pw, ph)
+    panel(x, y, pw, ph)
+    header(x, y, pw, "Subtitles", nil, "Style", "page:style")
+    local cy = y + 52 * u
+    local rx0, rw, right = x + 6 * u, pw - 12 * u, x + pw - 16 * u
+    local off = mp.get_property("sid") == "no"
+    row_hit("track:off", rx0, cy, rw, R)
+    label("Off", x + 16 * u, cy + R / 2, 14 * u, off and C.text or C.sub, 0, 4, off)
+    if off then check(right - 9 * u, cy + R / 2) end
+    cy = cy + R
+    row_hit("page:style:delay", rx0, cy, rw, R)
+    label("Delay", x + 16 * u, cy + R / 2, 14 * u, C.sub, 0, 4, false)
+    label(delay_text(), right - 16 * u, cy + R / 2, 13 * u, sync.on and sync.state == "done" and C.mauve or C.text, 0, 6, false)
+    stroke(right - 5 * u, cy + R / 2, 14 * u, C.overlay, { { 9, 5 }, { 16, 12 }, { 9, 19 } }, 2.2)
+    cy = cy + R
+    local sh = 54 * u
+    row_hit("autosync", rx0, cy, rw, sh)
+    label("Auto sync to audio", x + 16 * u, cy + 19 * u, 14 * u, C.text, 0, 4, false)
+    label(fit(sync_note(), pw - 92 * u, 11.5 * u), x + 16 * u, cy + 37 * u, 11.5 * u, sync.on and sync.state == "missing" and C.peach or C.overlay, 0, 4, false)
+    toggle_sw(right, cy + sh / 2, sync.on)
+    cy = cy + sh
+    if with_search then
+        local fx, fy, fw, fh = x + 14 * u, cy + 6 * u, pw - 28 * u, 32 * u
+        add_hit("search", "rect", fx, fy, fw, fh)
+        shape(rrect(fx, fy, fw, fh, 6 * u), { C.crust, 40 }, { search.focus and C.mauve or C.text, search.focus and 60 or 228 }, 1 * u)
+        stroke(fx + 16 * u, fy + fh / 2, 15 * u, C.overlay, concat(arc(10.5, 10.5, 6.5, 0, 360, 16), { { 15.5, 15.5 }, { 20.5, 20.5 } }), 2.0)
+        local tx = search.text ~= "" and search.text or (search.focus and "" or "Search languages")
+        label(tx, fx + 30 * u, fy + fh / 2, 13 * u, search.text ~= "" and C.text or C.overlay, 0, 4, false)
+        if search.focus and (mp.get_time() * 2) % 2 < 1.2 then
+            local cxp = fx + 31 * u + ulen(search.text) * 13 * 0.6 * u
+            shape(rrect(cxp, fy + 8 * u, 1.6 * u, fh - 16 * u, 0), { C.mauve, 0 })
+        end
+        cy = cy + 44 * u
+    end
+    if #tracks == 0 then
+        label(#all == 0 and "No subtitles for this one" or "No language matches", x + 16 * u, cy + R / 2, 13 * u, C.overlay, 0, 4, false)
+        cy = cy + R
+    end
+    local list_top = cy
+    for i = track_scroll + 1, track_scroll + rows do
+        local t = tracks[i]
+        row_hit("track:" .. t.id, rx0, cy, rw, R)
+        chip(t.code, x + 16 * u, cy + R / 2, 4, t.selected and C.text or C.sub, 10.5, 34 * u)
+        local tagw = t.tag ~= "" and (ulen(t.tag) * 11 * 0.62 + 10) * u or 0
+        label(fit(t.name, pw - 60 * u - 40 * u - tagw, 14 * u), x + 60 * u, cy + R / 2, 14 * u, t.selected and C.text or C.sub, 0, 4, t.selected)
+        if t.tag ~= "" then label(t.tag, right - 28 * u, cy + R / 2, 11 * u, C.overlay, 0, 6, false) end
+        if t.selected then check(right - 9 * u, cy + R / 2) end
+        cy = cy + R
+    end
+    if #tracks > rows and rows > 0 then -- a thin scroll bar: the wheel moves the list
+        local th = rows * R
+        local bh = math.max(18 * u, th * rows / #tracks)
+        local by = list_top + (th - bh) * track_scroll / (#tracks - rows)
+        shape(rrect(x + pw - 5 * u, by + 4 * u, 3 * u, bh - 8 * u, 1.5 * u), { C.text, 200 })
+    end
+    g.list = { x = x, y = list_top, w = pw, h = rows * R, more = #tracks > rows }
+    hline(x, cy + 2 * u, pw)
+    label("j cycles tracks · ANI_CLI_SUB_LANGS picks which load", x + 16 * u, cy + 20 * u, 11.5 * u, C.overlay, 0, 4, false)
+end
+
+-- Subtitle style: size, delay (the two "which came first" cards), auto sync, colour, position, outline, shadow,
+-- background, the video's bars
+local function draw_style()
+    local pw, R = 344 * u, 38 * u
+    local ph = 46 * u + 6 * u + 8 * R + 58 * u + 54 * u + 10 * u
+    local x, y = anchor_right(pw, ph)
+    panel(x, y, pw, ph)
+    header(x, y, pw, "Subtitle style", "subs")
+    local cy = y + 52 * u
+    local rx0, rw, right = x + 6 * u, pw - 12 * u, x + pw - 16 * u
+    local function name(str, dim) label(str, x + 16 * u, cy + R / 2, 14 * u, dim and C.overlay or C.text, 0, 4, false) end
+    local function stepper(title, value, minus, plus, dim)
+        name(title, dim)
+        local bs = 28 * u
+        local function btn(id, bx, is_plus)
+            local hot = hover == id
+            add_hit(id, "rect", bx - 2 * u, cy + R / 2 - bs / 2 - 2 * u, bs + 4 * u, bs + 4 * u)
+            shape(rrect(bx, cy + R / 2 - bs / 2, bs, bs, 6 * u), { hot and "45475a" or C.surface, 0 })
+            local mx0, my0 = bx + bs / 2, cy + R / 2
+            shape(rrect(mx0 - 5 * u, my0 - 1 * u, 10 * u, 2 * u, 1 * u), { dim and C.overlay or C.text, 0 })
+            if is_plus then shape(rrect(mx0 - 1 * u, my0 - 5 * u, 2 * u, 10 * u, 1 * u), { dim and C.overlay or C.text, 0 }) end
+        end
+        btn(plus, right - bs, true)
+        btn(minus, right - bs - 64 * u - bs, false)
+        label(value, right - bs - 32 * u, cy + R / 2, 13.5 * u, dim and C.overlay or C.text, 0, 5, true)
+        cy = cy + R
+    end
+    local function swatches(title, list, cur, prefix, ring)
+        name(title)
+        for i, hexc in ipairs(list) do
+            local sx = right - 10 * u - (#list - i) * 26 * u
+            local on = cur == hexc
+            add_hit(prefix .. hexc, "circle", sx, cy + R / 2, 12 * u)
+            if on then shape(circle(sx, cy + R / 2, 12.5 * u), nil, { C.text, 0 }, 1.6 * u) end
+            shape(circle(sx, cy + R / 2, (on and 8.5 or 10) * u), { hexc, 0 }, ring and { C.text, 200 } or nil, 1 * u)
+        end
+        cy = cy + R
+    end
+    stepper("Size", string.format("%d%%", math.floor((mp.get_property_number("sub-scale") or 1) * 100 + 0.5)), "size-", "size+")
+    -- delay: the value, which resets it when it is not where it belongs, then two cards named for what you notice
+    name("Delay")
+    local d = mp.get_property_number("sub-delay") or 0
+    local home = (sync.on and sync.delay) or 0
+    local dv = delay_text()
+    if math.abs(d - home) >= 0.05 then
+        local pwid = (ulen(dv) * 13 * 0.62 + 58) * u
+        local hot = hover == "delay0"
+        add_hit("delay0", "rect", right - pwid, cy + R / 2 - 12 * u, pwid, 24 * u)
+        shape(rrect(right - pwid, cy + R / 2 - 12 * u, pwid, 24 * u, 6 * u), { hot and "45475a" or C.surface, 0 })
+        label(dv, right - pwid + 10 * u, cy + R / 2, 13 * u, C.text, 0, 4, true)
+        label("reset", right - 9 * u, cy + R / 2, 11.5 * u, C.overlay, 0, 6, false)
+    else
+        label(dv, right, cy + R / 2, 13 * u, sync.on and sync.state == "done" and C.mauve or C.overlay, 0, 6, false)
+    end
+    cy = cy + R
+    local gap, bh = 8 * u, 50 * u
+    local bw = (pw - 32 * u - gap) / 2
+    local function card(id, i, title, note)
+        local bx = x + 16 * u + (i - 1) * (bw + gap)
+        local hot = hover == id
+        add_hit(id, "rect", bx, cy, bw, bh)
+        shape(rrect(bx, cy, bw, bh, 8 * u), { hot and "45475a" or C.surface, hot and 0 or 60 }, { C.text, hot and 225 or 236 }, 1 * u)
+        label(title, bx + bw / 2, cy + bh / 2 - 8 * u, 13.5 * u, C.text, 0, 5, true)
+        label(note, bx + bw / 2, cy + bh / 2 + 10 * u, 11 * u, C.overlay, 0, 5, false)
+    end
+    -- heard the line before it showed: the subtitles are late, so they come sooner (less delay); saw it first: later
+    card("delay-", 1, "Heard it first", "show subtitles sooner")
+    card("delay+", 2, "Saw it first", "show subtitles later")
+    cy = cy + bh + 8 * u
+    local sh = 54 * u
+    row_hit("autosync", rx0, cy, rw, sh)
+    label("Auto sync to audio", x + 16 * u, cy + 19 * u, 14 * u, C.text, 0, 4, false)
+    label(fit(sync_note(), pw - 92 * u, 11.5 * u), x + 16 * u, cy + 37 * u, 11.5 * u, sync.on and sync.state == "missing" and C.peach or C.overlay, 0, 4, false)
+    toggle_sw(right, cy + sh / 2, sync.on)
+    cy = cy + sh
+    swatches("Colour", SUB_COLORS, (mp.get_property("sub-color") or ""):sub(-6):lower(), "color:")
+    stepper("Position", string.format("%d", mp.get_property_number("sub-pos") or 100), "pos-", "pos+")
+    -- with a background box mpv draws no shadow (dimmed then); the outline size becomes the box's padding
+    local ol = mp.get_property_number("sub-outline-size") or 1.65
+    stepper("Outline", ol < 0.05 and "Off" or string.format("%.1f", ol), "outline-", "outline+")
+    local shd = mp.get_property_number("sub-shadow-offset") or 0
+    stepper("Shadow", shd < 0.05 and "Off" or string.format("%.1f", shd), "shadow-", "shadow+", sub_bg > 0)
+    stepper("Background", sub_bg == 0 and "Off" or string.format("%d%%", sub_bg), "bg-", "bg+")
+    -- the video's bars: dark swatches, so each gets a faint ring
+    swatches("Video bars", BAR_COLORS, (mp.get_property("background-color") or ""):sub(-6):lower(), "bars:", true)
+end
+
+-- Source: every stream ani-cli found for this episode; picking one reloads it at the same moment
+local function draw_sourcemenu()
+    local names = mp.get_property_native("user-data/ani/sources") or {}
+    local cur = mp.get_property_native("user-data/ani/source")
+    local pw, R = 344 * u, 40 * u
+    local shown = math.min(#names, 10)
+    local ph = 46 * u + 6 * u + shown * R + 36 * u
+    local x, y = anchor_on(g.src_cx, pw, ph)
+    panel(x, y, pw, ph)
+    header(x, y, pw, "Source")
+    local cy = y + 52 * u
+    local right = x + pw - 16 * u
+    for i = 1, shown do
+        local id, sel = "src:" .. i, i == cur
+        row_hit(id, x + 6 * u, cy, pw - 12 * u, R)
+        -- "kiwi/hd-1 (sub)" → kiwi/hd-1 + a "sub" chip; "vidly 1080p" → vidly + a "1080p" chip
+        local nm, tag = names[i]:match("^(.-)%s*%((.-)%)$")
+        if not nm then
+            tag = names[i]:match("(%d%d%d%d?p)")
+            nm = tag and names[i]:gsub("%s*·?%s*" .. tag, "") or names[i]
+        end
+        label(tostring(i), x + 22 * u, cy + R / 2, 12 * u, C.overlay, 0, 5, true)
+        label(fit(nm, pw - 150 * u, 14 * u), x + 40 * u, cy + R / 2, 14 * u, sel and C.text or C.sub, 0, 4, sel)
+        if tag and tag ~= "" then chip(tag, right - 30 * u, cy + R / 2, 6, sel and C.text or C.sub, 10.5) end
+        if sel then check(right - 9 * u, cy + R / 2) end
+        cy = cy + R
+    end
+    hline(x, cy + 2 * u, pw)
+    label(#names > 1 and "Keeps your place · S for the next one" or "The only stream found for this one", x + 16 * u, cy + 20 * u, 11.5 * u, C.overlay, 0, 4, false)
+end
+
+-- Settings (the speed button): four tiles, the auto switches, then links to the style page and the shortcuts
+local function draw_settings()
+    local as_on = mp.get_property_native("user-data/ani/auto_skip")
+    local has_ani = as_on ~= nil
+    local pw, R = 344 * u, 44 * u
+    local th = 54 * u
+    local ph = 46 * u + 14 * u + 2 * th + 8 * u + 10 * u + (has_ani and 3 * R + 10 * u or 0) + 2 * 40 * u + 8 * u
+    local x, y = anchor_right(pw, ph)
+    panel(x, y, pw, ph)
+    header(x, y, pw, "Settings")
+    local cy = y + 60 * u
+    local right = x + pw - 16 * u
+    local tw = (pw - 32 * u - 8 * u) / 2
+    local names = mp.get_property_native("user-data/ani/sources") or {}
+    local n = mp.get_property_native("user-data/ani/source")
+    local src = (n and names[n]) and (names[n]:match("^(.-)%s*%(") or names[n]) or "—"
+    local vh = mp.get_property_native("video-params/h")
+    local st = sel_track("sub")
+    local subv = st and ((st.lang and (LANG[st.lang:sub(1, 2):lower()] or st.lang)) or st.title or "On") or "Off"
+    local tiles = {
+        { "SOURCE", src, #names > 0 and "page:src" or nil },
+        { "QUALITY", vh and (vh .. "p") or "—", nil },
+        { "SUBTITLES", subv, "page:subs" },
+        { "SPEED", string.format("%gx", mp.get_property_number("speed") or 1), "speed:cycle" },
+    }
+    for i, t in ipairs(tiles) do
+        local tx = x + 16 * u + ((i - 1) % 2) * (tw + 8 * u)
+        local ty = cy + math.floor((i - 1) / 2) * (th + 8 * u)
+        local hot = t[3] and hover == t[3]
+        if t[3] then add_hit(t[3], "rect", tx, ty, tw, th) end
+        shape(rrect(tx, ty, tw, th, 8 * u), { hot and "45475a" or C.surface, hot and 0 or 70 }, { C.text, 236 }, 1 * u)
+        label(t[1], tx + 12 * u, ty + 17 * u, 9.5 * u, C.overlay, 0, 4, true)
+        label(fit(t[2], tw - 24 * u, 14 * u), tx + 12 * u, ty + 36 * u, 14 * u, C.text, 0, 4, true)
+    end
+    cy = cy + 2 * th + 8 * u + 10 * u
+    if has_ani then
+        local function sw(id, title, key, on)
+            row_hit(id, x + 6 * u, cy, pw - 12 * u, R)
+            label(title, x + 16 * u, cy + R / 2, 14 * u, C.text, 0, 4, false)
+            chip(key, right - 48 * u, cy + R / 2, 6, C.sub, 11)
+            toggle_sw(right, cy + R / 2, on)
+            cy = cy + R
+        end
+        sw("auto_skip", "Auto skip openings & endings", "a", as_on)
+        sw("auto_next", "Auto next episode", "N", mp.get_property_native("user-data/ani/auto_next"))
+        sw("skip_filler", "Skip filler episodes", "F", mp.get_property_native("user-data/ani/skip_filler"))
+        hline(x, cy + 5 * u, pw)
+        cy = cy + 10 * u
+    end
+    local function link(id, title, key)
+        row_hit(id, x + 6 * u, cy, pw - 12 * u, 40 * u)
+        label(title, x + 16 * u, cy + 20 * u, 14 * u, C.text, 0, 4, false)
+        if key then chip(key, right - 18 * u, cy + 20 * u, 6, C.sub, 11) end
+        stroke(right - 5 * u, cy + 20 * u, 14 * u, C.overlay, { { 9, 5 }, { 16, 12 }, { 9, 19 } }, 2.2)
+        cy = cy + 40 * u
+    end
+    link("page:style", "Subtitle style")
+    link("page:keys", "Keyboard shortcuts", "?")
+end
+
+-- Keyboard shortcuts (a page of Settings; ? on the dock and h open it straight away)
+local function draw_keys()
+    local pw, R = 344 * u, 30 * u
+    local ph = 46 * u + 10 * u + #KEYS * R + 10 * u
+    local x, y = anchor_right(pw, ph)
+    panel(x, y, pw, ph)
+    header(x, y, pw, "Keyboard shortcuts", "set")
+    local cy = y + 56 * u
     for _, k in ipairs(KEYS) do
-        label(k[1], x + 24 * u, cy + krow / 2, 14 * u, C.sub, 0, 4, false)
-        local cw = (#k[2] * 7.4 + 16) * u
-        shape(rrect(x + pw - 24 * u - cw, cy + krow / 2 - 10 * u, cw, 20 * u, 6 * u), { "ffffff", 226 })
-        label(k[2], x + pw - 24 * u - cw / 2, cy + krow / 2, 12 * u, C.text, 0, 5, true)
-        cy = cy + krow
+        label(k[1], x + 16 * u, cy + R / 2, 13.5 * u, C.sub, 0, 4, false)
+        chip(k[2], x + pw - 16 * u, cy + R / 2, 6, C.text, 11)
+        cy = cy + R
     end
 end
 
 -- the Auto skip dropdown (the ▾ half of the button): openings & endings, and filler episodes
 local function draw_skipmenu()
-    local row, pw = 50 * u, 320 * u
-    local ph = 52 * u + 2 * row + 10 * u
-    local x = math.max(g.x0, math.min(w - g.x0 - pw, (g.skip_cx or w / 2) - pw / 2))
-    local y = g.pop.bottom - ph
-    add_hit("pop", "rect", x, y, pw, ph)
-    glass(x, y, pw, ph, 18 * u)
-    label("Auto skip", x + 24 * u, y + 28 * u, 17 * u, C.text, 0, 4, true)
-    local cy = y + 50 * u
-    local function item(id, name, note, key, on)
-        if hover == id then shape(rrect(x + 10 * u, cy, pw - 20 * u, row - 2 * u, 10 * u), { C.text, 232 }) end
-        add_hit(id, "rect", x + 10 * u, cy, pw - 20 * u, row - 2 * u)
-        label(name, x + 24 * u, cy + row / 2 - 8 * u, 15 * u, C.text, 0, 4, false)
-        label(note, x + 24 * u, cy + row / 2 + 10 * u, 11.5 * u, C.overlay, 0, 4, false)
-        local sx, sy, sw, sh = x + pw - 24 * u - 48 * u, cy + row / 2 - 13 * u, 48 * u, 26 * u
-        shape(rrect(sx, sy, sw, sh, sh / 2), { on and C.mauve or C.overlay, on and 0 or 70 })
-        shape(circle(on and sx + sw - sh / 2 or sx + sh / 2, sy + sh / 2, sh / 2 - 3 * u), { "ffffff", 0 })
-        label(key, sx - 14 * u, cy + row / 2, 12 * u, C.overlay, 0, 6, false)
-        cy = cy + row
+    local pw, R = 344 * u, 56 * u
+    local ph = 46 * u + 6 * u + 2 * R + 6 * u
+    local x, y = anchor_on(g.skip_cx, pw, ph)
+    panel(x, y, pw, ph)
+    header(x, y, pw, "Auto skip")
+    local cy = y + 52 * u
+    local right = x + pw - 16 * u
+    local function item(id, title, note, key, on)
+        row_hit(id, x + 6 * u, cy, pw - 12 * u, R)
+        label(title, x + 16 * u, cy + R / 2 - 9 * u, 14 * u, C.text, 0, 4, false)
+        label(note, x + 16 * u, cy + R / 2 + 10 * u, 11.5 * u, C.overlay, 0, 4, false)
+        chip(key, right - 48 * u, cy + R / 2, 6, C.sub, 11)
+        toggle_sw(right, cy + R / 2, on)
+        cy = cy + R
     end
     item("auto_skip", "Openings & endings", "Recaps too, from AniSkip", "a", mp.get_property_native("user-data/ani/auto_skip"))
     item("skip_filler", "Filler episodes", "Next and auto-next jump over them", "F", mp.get_property_native("user-data/ani/skip_filler"))
-end
-
--- the Source dropdown: every stream ani-cli found for this episode; picking one reloads it at the same moment
-local function draw_sourcemenu()
-    local names = mp.get_property_native("user-data/ani/sources") or {}
-    local cur = mp.get_property_native("user-data/ani/source")
-    local row, pw = 38 * u, 360 * u
-    local shown = math.min(#names, 10)
-    local ph = 52 * u + shown * row + 34 * u
-    local x = math.max(g.x0, math.min(w - g.x0 - pw, (g.src_cx or w / 2) - pw / 2))
-    local y = g.pop.bottom - ph
-    add_hit("pop", "rect", x, y, pw, ph)
-    glass(x, y, pw, ph, 18 * u)
-    label("Source", x + 24 * u, y + 28 * u, 17 * u, C.text, 0, 4, true)
-    local cy = y + 50 * u
-    for i = 1, shown do
-        local id, sel = "src:" .. i, i == cur
-        if hover == id then shape(rrect(x + 10 * u, cy, pw - 20 * u, row - 2 * u, 10 * u), { C.text, 232 }) end
-        add_hit(id, "rect", x + 10 * u, cy, pw - 20 * u, row - 2 * u)
-        local name = names[i]
-        if #name > 38 then name = name:sub(1, 37) .. "…" end
-        label(name, x + 52 * u, cy + row / 2 - 1 * u, 15 * u, sel and C.text or C.sub, 0, 4, sel)
-        if sel then
-            local kx, ky = x + 25 * u, cy + row / 2
-            shape(string.format("m %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f", kx, ky, kx + 4 * u, ky + 4.5 * u, kx + 12 * u, ky - 5 * u, kx + 4 * u, ky + 4.5 * u),
-                nil, { C.mauve, 0 }, 2.4 * u)
-        end
-        cy = cy + row
-    end
-    label(#names > 1 and "Keeps your place · S for the next one" or "The only stream found for this one", x + 24 * u, cy + 14 * u, 12 * u, C.overlay, 0, 4, false)
 end
 
 -- ---------------------------------------------------------------- the popover
@@ -422,113 +872,9 @@ local function draw_popover()
     if pop_kind == "keys" then return draw_keys() end
     if pop_kind == "src" then return draw_sourcemenu() end
     if pop_kind == "skip" then return draw_skipmenu() end
-    local tracks = sub_tracks()
-    local shown = math.min(#tracks, 4)
-    local row, pw = 33 * u, 372 * u
-    local ph = (52 + 14) * u + (shown + 1) * row + 8 * row + 22 * u + 58 * u -- + the delay buttons under their row
-    local x = g.pop.right - pw
-    local y = g.pop.bottom - ph
-    add_hit("pop", "rect", x, y, pw, ph)
-    glass(x, y, pw, ph, 18 * u)
-    label("Subtitles", x + 24 * u, y + 28 * u, 17 * u, C.text, 0, 4, true)
-    local cy = y + 52 * u + 4 * u
-    local function trow(id, name, selected)
-        local hot = hover == "track:" .. id
-        if hot then shape(rrect(x + 10 * u, cy, pw - 20 * u, row - 2 * u, 10 * u), { C.text, 232 }) end
-        add_hit("track:" .. id, "rect", x + 10 * u, cy, pw - 20 * u, row - 2 * u)
-        label(name, x + 52 * u, cy + row / 2 - 1 * u, 15 * u, selected and C.text or C.sub, 0, 4, selected)
-        if selected then
-            local kx, ky = x + 25 * u, cy + row / 2
-            shape(string.format("m %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f", kx, ky, kx + 4 * u, ky + 4.5 * u, kx + 12 * u, ky - 5 * u, kx + 4 * u, ky + 4.5 * u),
-                nil, { C.mauve, 0 }, 2.4 * u)
-        end
-        cy = cy + row
-    end
-    trow("off", "Off", mp.get_property("sid") == "no")
-    for i = 1, shown do trow(tostring(tracks[i].id), tracks[i].name, tracks[i].selected) end
-    shape(string.format("m %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f", x + 24 * u, cy + 5 * u, x + pw - 24 * u, cy + 5 * u, x + pw - 24 * u, cy + 6 * u, x + 24 * u, cy + 6 * u),
-        { C.text, 228 })
-    cy = cy + 12 * u
-
-    local function stepper(name, value, minus, plus, dim)
-        label(name, x + 24 * u, cy + row / 2, 15 * u, dim and C.overlay or C.sub, 0, 4, false)
-        local bx = x + pw - 24 * u - 118 * u
-        for i, id in ipairs({ minus, plus }) do
-            local bcx = i == 1 and bx or bx + 118 * u
-            local hot = hover == id
-            shape(circle(bcx, cy + row / 2, 13 * u), { hot and C.text or "ffffff", hot and 150 or 226 })
-            add_hit(id, "circle", bcx, cy + row / 2, 15 * u)
-            shape(rrect(bcx - 5 * u, cy + row / 2 - 1 * u, 10 * u, 2 * u, 1 * u), { C.text, 0 })
-            if i == 2 then shape(rrect(bcx - 1 * u, cy + row / 2 - 5 * u, 2 * u, 10 * u, 1 * u), { C.text, 0 }) end
-        end
-        label(value, bx + 59 * u, cy + row / 2, 15 * u, dim and C.overlay or C.text, 0, 5, true)
-        cy = cy + row
-    end
-    stepper("Size", string.format("%d%%", math.floor((mp.get_property_number("sub-scale") or 1) * 100 + 0.5)), "size-", "size+")
-    -- delay: two wide buttons named for what you notice (no need to know which sign means what), the value above
-    -- them; when it is not 0 the value doubles as a reset button
-    local d = mp.get_property_number("sub-delay") or 0
-    label("Delay", x + 24 * u, cy + row / 2, 15 * u, C.sub, 0, 4, false)
-    local zero = math.abs(d) < 0.05
-    local dv = zero and "In sync" or string.format("%+.1fs", d)
-    local rx = x + pw - 24 * u
-    if zero then
-        label(dv, rx, cy + row / 2, 14 * u, C.overlay, 0, 6, false)
-    else
-        local rw = (#dv * 8.2 + 64) * u
-        local hot = hover == "delay0"
-        shape(rrect(rx - rw, cy + row / 2 - 12 * u, rw, 24 * u, 12 * u), { hot and C.text or "ffffff", hot and 200 or 226 })
-        add_hit("delay0", "rect", rx - rw, cy + row / 2 - 12 * u, rw, 24 * u)
-        label(dv, rx - rw + 12 * u, cy + row / 2, 14 * u, C.text, 0, 4, true)
-        label("reset", rx - 12 * u, cy + row / 2, 12 * u, C.overlay, 0, 6, false)
-    end
-    cy = cy + row
-    local gap, bh = 10 * u, 50 * u
-    local bw = (pw - 48 * u - gap) / 2
-    local function dbtn(id, i, title, note)
-        local bx = x + 24 * u + (i - 1) * (bw + gap)
-        local hot = hover == id
-        shape(rrect(bx, cy, bw, bh, 14 * u), { hot and C.text or "ffffff", hot and 200 or 224 }, { "ffffff", hot and 200 or 222 }, 1 * u)
-        add_hit(id, "rect", bx, cy, bw, bh)
-        label(title, bx + bw / 2, cy + bh / 2 - 8 * u, 15 * u, C.text, 0, 5, true)
-        label(note, bx + bw / 2, cy + bh / 2 + 11 * u, 11.5 * u, C.overlay, 0, 5, false)
-    end
-    -- heard the line before it showed: the subtitles are late, so they come sooner (less delay); saw it first: later
-    dbtn("delay-", 1, "Heard it first", "show subtitles sooner")
-    dbtn("delay+", 2, "Saw it first", "show subtitles later")
-    cy = cy + bh + 8 * u
-    stepper("Position", string.format("%d", mp.get_property_number("sub-pos") or 100), "pos-", "pos+")
-
-    label("Colour", x + 24 * u, cy + row / 2, 15 * u, C.sub, 0, 4, false)
-    local cur = (mp.get_property("sub-color") or ""):sub(-6):lower()
-    for i, hexc in ipairs(SUB_COLORS) do
-        local sx = x + pw - 24 * u - 9 * u - (#SUB_COLORS - i) * 27 * u
-        local on = cur == hexc
-        add_hit("color:" .. hexc, "circle", sx, cy + row / 2, 13 * u)
-        if on then shape(circle(sx, cy + row / 2, 13 * u), nil, { "ffffff", 0 }, 1.8 * u) end
-        shape(circle(sx, cy + row / 2, (on and 9 or 10) * u), { hexc, 0 })
-    end
-    cy = cy + row
-
-    -- with a background box mpv draws no shadow (greyed out then); the outline size becomes the box's padding
-    local boxed = sub_bg > 0
-    local ol = mp.get_property_number("sub-outline-size") or 1.65
-    stepper("Outline", ol < 0.05 and "Off" or string.format("%.1f", ol), "outline-", "outline+")
-    local sh = mp.get_property_number("sub-shadow-offset") or 0
-    stepper("Shadow", sh < 0.05 and "Off" or string.format("%.1f", sh), "shadow-", "shadow+", boxed)
-    stepper("Background", sub_bg == 0 and "Off" or string.format("%d%%", sub_bg), "bg-", "bg+")
-
-    -- the video's bars: dark swatches, so each gets a faint ring to stand out from the glass
-    label("Video bars", x + 24 * u, cy + row / 2, 15 * u, C.sub, 0, 4, false)
-    local bars = (mp.get_property("background-color") or ""):sub(-6):lower()
-    for i, hexc in ipairs(BAR_COLORS) do
-        local sx = x + pw - 24 * u - 9 * u - (#BAR_COLORS - i) * 27 * u
-        local on = bars == hexc
-        add_hit("bars:" .. hexc, "circle", sx, cy + row / 2, 13 * u)
-        if on then shape(circle(sx, cy + row / 2, 13 * u), nil, { "ffffff", 0 }, 1.8 * u) end
-        shape(circle(sx, cy + row / 2, (on and 9 or 10) * u), { hexc, 0 }, { "ffffff", 190 }, 1 * u)
-    end
-    cy = cy + row
+    if pop_kind == "set" then return draw_settings() end
+    if pop_kind == "style" then return draw_style() end
+    return draw_subs()
 end
 
 -- ---------------------------------------------------------------- frame
@@ -617,6 +963,10 @@ local function dump_ass()
     f:write("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
     f:write("Style: Default,Nunito,20,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
     for _, l in ipairs(lines) do f:write("Dialogue: 0,0:00:00.00,0:01:00.00,Default,,0,0,0,," .. l .. "\n") end
+    -- the hit areas too, as comments (libass skips them): tests aim the mouse at a control by its id
+    for _, q in ipairs(hits) do
+        f:write(string.format("Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,,hit %s %s %.1f %.1f %.1f %s\n", q.id, q.kind, q.a, q.b, q.c, q.d and string.format("%.1f", q.d) or "-"))
+    end
     f:close()
 end
 
@@ -822,7 +1172,7 @@ local function draw()
         -- ASS closes every path, so each stroke runs out and back (like the checkmark)
         local function arrow(x0, x1, yy)
             local d = x1 > x0 and -b or b
-            shape(string.format("m %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f", x0, yy, x1, yy, x1 + d, yy - b, x1, yy, x1 + d, yy + b, x1, yy), nil, { ic, 0 }, 2 * u)
+            shape(string.format("m %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f l %.1f %.1f", x0, yy, x1, yy, x1 + d, yy - b, x1, yy, x1 + d, yy + b, x1, yy), nil, { ic, 0 }, 0.75 * u) -- a border grows both ways: 1.5 px
         end
         arrow(scx - a, scx + a, cy - hy)
         arrow(scx + a, scx - a, cy + hy)
@@ -835,14 +1185,18 @@ local function draw()
     end
     local ccx = cx2 + step2 / 2
     local sub_on = mp.get_property("sid") ~= "no"
+    local subs_open = popup and (pop_kind == "subs" or pop_kind == "style")
     add_hit("cc", "circle", ccx, cy, 19 * u)
-    if hover == "cc" and not (popup and pop_kind == "subs") then shape(circle(ccx, cy, 16 * u), { "ffffff", 222 }) end
-    if popup and pop_kind == "subs" then shape(circle(ccx, cy, 16 * u), { C.mauve, 0 }) end
-    oicon("cc", ccx, cy, 23 * u, (popup and pop_kind == "subs") and C.crust or (sub_on and (hover == "cc" and "ffffff" or C.text) or C.overlay))
+    if hover == "cc" and not subs_open then shape(circle(ccx, cy, 16 * u), { "ffffff", 222 }) end
+    if subs_open then shape(circle(ccx, cy, 16 * u), { C.mauve, 0 }) end
+    oicon("cc", ccx, cy, 23 * u, subs_open and C.crust or (sub_on and (hover == "cc" and "ffffff" or C.text) or C.overlay))
+    -- the speed shows on the Settings button (the speed tile in there changes it)
     local sx = ccx + step2
+    local set_open = popup and pop_kind == "set"
     add_hit("speed", "circle", sx, cy, 19 * u)
-    if hover == "speed" then shape(circle(sx, cy, 16 * u), { "ffffff", 222 }) end
-    label(string.format("%gx", mp.get_property_number("speed") or 1), sx, cy, 13 * u, hover == "speed" and "ffffff" or C.text, 0, 5, 0.3)
+    if hover == "speed" and not set_open then shape(circle(sx, cy, 16 * u), { "ffffff", 222 }) end
+    if set_open then shape(circle(sx, cy, 16 * u), { C.mauve, 0 }) end
+    label(string.format("%gx", mp.get_property_number("speed") or 1), sx, cy, 13 * u, set_open and C.crust or (hover == "speed" and "ffffff" or C.text), 0, 5, 0.3)
     local fx = sx + step2
     button("full", fx, 13 * u, function(c) oicon(mp.get_property_native("fullscreen") and "full_exit" or "full", fx, cy, 21 * u, c) end)
     g.pop = { right = w - g.x0 - 6 * u, bottom = g.dy - 14 * u }
@@ -927,6 +1281,7 @@ local function on_click(ev)
     if ev.event == "up" then dragging = nil; return end
     if ev.event ~= "down" then return end
     local id = hover
+    if id ~= "search" then search.focus = false end
     if id == "bar" then dragging = "bar"; set_bar(mx)
     elseif id == "vol" then dragging = "vol"; set_vol(mx)
     elseif id == "play" then mp.commandv("cycle", "pause")
@@ -937,8 +1292,13 @@ local function on_click(ev)
     elseif id == "skipbtn" then mp.commandv("script-message-to", "ani", "skip")
     elseif id == "mute" then mp.commandv("cycle", "mute")
     elseif id == "full" then mp.commandv("cycle", "fullscreen")
-    elseif id == "speed" then cycle_speed()
-    elseif id == "cc" then if popup and pop_kind == "subs" then popup = false else popup, pop_kind = true, "subs" end
+    elseif id == "speed" then if popup and pop_kind == "set" then popup = false else popup, pop_kind = true, "set" end
+    elseif id == "speed:cycle" then cycle_speed()
+    elseif id == "cc" then if popup and (pop_kind == "subs" or pop_kind == "style") then popup = false else popup, pop_kind = true, "subs" end
+    elseif id and id:find("^page:") then popup, pop_kind, track_scroll = true, id:match("^page:(%a+)"), 0
+    elseif id == "close" then popup = false
+    elseif id == "autosync" then set_autosync(not sync.on)
+    elseif id == "search" then search.focus = true
     elseif id == "keys" then if popup and pop_kind == "keys" then popup = false else popup, pop_kind = true, "keys" end
     elseif id == "auto_skip" then mp.commandv("script-message-to", "ani", "toggle", "skip")
     elseif id == "auto_next" then mp.commandv("script-message-to", "ani", "toggle", "next")
@@ -953,7 +1313,7 @@ local function on_click(ev)
     elseif id == "size+" then step("sub-scale", 0.1, 0.4, 3, 2)
     elseif id == "delay-" then step("sub-delay", -0.1, -60, 60, 1)
     elseif id == "delay+" then step("sub-delay", 0.1, -60, 60, 1)
-    elseif id == "delay0" then mp.set_property_number("sub-delay", 0); save_subs()
+    elseif id == "delay0" then mp.set_property_number("sub-delay", (sync.on and sync.delay) or 0); save_subs()
     elseif id == "pos-" then step("sub-pos", -3, 0, 150, 0)
     elseif id == "pos+" then step("sub-pos", 3, 0, 150, 0)
     elseif id and id:find("^color:") then mp.set_property("sub-color", "#" .. id:sub(7)); save_subs()
@@ -967,7 +1327,7 @@ local function on_click(ev)
     elseif id and id:find("^track:") then
         local t = id:sub(7)
         mp.set_property("sid", t == "off" and "no" or t)
-    elseif id == nil and popup then popup = false end
+    elseif id == nil and popup then popup = false; search.text = "" end
 end
 
 local function update_binding()
@@ -986,6 +1346,32 @@ local function update_binding()
     elseif not eat and dbl_on then
         mp.remove_key_binding("glass_dbl"); dbl_on = false
     end
+    -- the wheel scrolls a long track list while the mouse is over it (it seeks everywhere else)
+    local L = g.list
+    local wheel = popup and pop_kind == "subs" and L and L.more and mx >= L.x and mx <= L.x + L.w and my >= L.y and my <= L.y + L.h
+    if wheel and not wheel_on then
+        mp.add_forced_key_binding("WHEEL_UP", "glass_wheel_up", function() track_scroll = math.max(0, track_scroll - 1) end, { repeatable = true })
+        mp.add_forced_key_binding("WHEEL_DOWN", "glass_wheel_down", function() track_scroll = track_scroll + 1 end, { repeatable = true })
+        wheel_on = true
+    elseif not wheel and wheel_on then
+        mp.remove_key_binding("glass_wheel_up"); mp.remove_key_binding("glass_wheel_down"); wheel_on = false
+    end
+    -- typing into the language search: letters go to it (not to mpv's keys) until Enter, Esc or a click elsewhere
+    if search.focus and not (popup and pop_kind == "subs") then search.focus = false end
+    if search.focus and not typing_on then
+        mp.add_forced_key_binding("ANY_UNICODE", "glass_type", function(e)
+            -- key_text is what the key types; keys sent over IPC carry only their name
+            local c = e.key_text or (e.key_name == "SPACE" and " ") or (e.key_name and #e.key_name == 1 and e.key_name)
+            if e.event ~= "up" and c and c:match("^[%w%s%-]$") then search.text = search.text .. c; track_scroll = 0 end
+        end, { complex = true, repeatable = true })
+        mp.add_forced_key_binding("BS", "glass_type_bs", function() search.text = search.text:gsub("[%z\1-\127\194-\244][\128-\191]*$", ""); track_scroll = 0 end, { repeatable = true })
+        mp.add_forced_key_binding("ENTER", "glass_type_enter", function() search.focus = false end)
+        mp.add_forced_key_binding("ESC", "glass_type_esc", function() search.focus, search.text = false, "" end)
+        typing_on = true
+    elseif not search.focus and typing_on then
+        for _, n in ipairs({ "glass_type", "glass_type_bs", "glass_type_enter", "glass_type_esc" }) do mp.remove_key_binding(n) end
+        typing_on = false
+    end
 end
 
 local function tick()
@@ -993,6 +1379,7 @@ local function tick()
     if (not w or w == 0) and opts.dump ~= "" then w, h = 1280, 720 end -- offscreen check without a window
     if not w or w == 0 then return end
     sync_ranges()
+    if sync.on and (not sync_check or mp.get_time() - sync_check > 0.5) then sync_check = mp.get_time(); start_sync() end
     local was = hover
     hover = inside and find_hit(mx, my) or nil
     if hover ~= was then mp.set_property_native("user-data/glass/hover", hover or "") end -- for testing the hit areas over IPC
@@ -1052,7 +1439,12 @@ mp.observe_property("mouse-pos", "native", function(_, p)
     if p.x ~= mx or p.y ~= my then last_move = mp.get_time() end
     mx, my = p.x, p.y
 end)
-mp.add_key_binding("c", "glass_subs", function() if popup and pop_kind == "subs" then popup = false else popup, pop_kind = true, "subs" end end)
+if opts.dump ~= "" then -- tests without a window: a pretend mouse ("script-message-to glass glass-mouse x y")
+    mp.register_script_message("glass-mouse", function(x, y) mx, my, inside, last_move = tonumber(x), tonumber(y), true, mp.get_time() end)
+end
+mp.add_key_binding("c", "glass_subs", function()
+    if popup and (pop_kind == "subs" or pop_kind == "style") then popup = false else popup, pop_kind = true, "subs" end
+end)
 mp.add_key_binding("h", "glass_keys", function()
     if mp.get_property_native("user-data/ani/auto_skip") == nil then return end
     if popup and pop_kind == "keys" then popup = false else popup, pop_kind = true, "keys" end

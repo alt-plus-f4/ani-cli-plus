@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/alt-plus-f4/ani-cli-plus/main/insta
 ```
 
 Downloads the release for your system into `~/.local/share/ani-cli-plus`, links `~/.local/bin/ani` to it and installs
-mpv and fzf when they are missing (Homebrew on macOS; on Linux install `mpv` with your package manager). Run it again to update.
+mpv, fzf and alass when they are missing (Homebrew on macOS; on Linux install `mpv` with your package manager). Run it again to update.
 
 - With the Raycast extension (macOS, needs Node.js): `curl -fsSL …/install.sh | sh -s -- --raycast`
 - From a clone: `./install.sh --link` builds with cargo and links `ani` to the clone (for working on it)
@@ -29,7 +29,7 @@ mpv and fzf when they are missing (Homebrew on macOS; on Linux install `mpv` wit
 brew install alt-plus-f4/tap/ani-cli-plus
 ```
 
-Installs the release with mpv and fzf; `brew upgrade` updates it. The Raycast extension finds this `ani` by itself
+Installs the release with mpv, fzf and alass; `brew upgrade` updates it. The Raycast extension finds this `ani` by itself
 (`brew info ani-cli-plus` shows how to add the extension). New releases reach the tap with
 the release workflow (`HOMEBREW_TAP_KEY`: a deploy key with write access to the tap), or by hand with
 `packaging/homebrew/update-formula.sh vX.Y.Z <tap clone>`.
@@ -142,14 +142,20 @@ Install: `install.sh --raycast`, or `cd raycast && npm install && npm run dev`, 
   API key). Ids look like `mv-tt1160419` (movie) and `tv-tt0903747` (series). Series episodes are numbered straight
   through the seasons, so next / previous, auto-next, continue, resume and `--notify` work as for anime.
 - Streams: several resolvers are asked at once, every stream they return is probed in parallel and the first that
-  answers (in preference order) plays: **cno**, **vix** ([vixsrc](https://vixsrc.to), 720p, English audio picked),
+  answers (in preference order) plays: **vidly** ([vidly.pro](https://vidly.pro), often 1080p with several audio
+  languages, English picked; 480p-only titles are skipped), **cno**, **vix** ([vixsrc](https://vixsrc.to), 720p, English audio picked),
   **Solis**, then **111477** (raw remux files, last resort). `ANI_CLI_CINE_RESOLVERS="vix cno"` changes the order;
   `vidrift` and `bingr` still exist but are off by default (both sit behind Cloudflare's bot check now). Hosts that
-  failed lately are tried last; a source that just doesn't have a title doesn't count as failed.
+  failed lately are held back, but only until 2.5 s have passed with nothing working (a host that failed once is
+  often fine again); a source that just doesn't have a title doesn't count as failed.
 - Each stream is probed as soon as its resolver answers, so a slow or hung resolver doesn't hold up the rest; a
-  working stream waits at most 2 s for a better-ranked one still being probed.
-- **Subtitles**: besides the resolvers' own, English subtitles come from [subs2.wing.st](https://subs2.wing.st)
-  (OpenSubtitles and ShowBox, by TMDB id), asked alongside the stream search. `ANI_CLI_WING_SUBS=0` turns it off.
+  working stream waits at most 1.5 s for a better-ranked one still being probed.
+- **Subtitles**: [subs2.wing.st](https://subs2.wing.st) (OpenSubtitles and ShowBox, by TMDB id, ~50 languages) is
+  asked alongside the stream search, after the winning source's own subtitles. `ANI_CLI_SUB_LANGS="en,bg"` picks the
+  languages: the first is shown at start, the others are extra tracks to switch to in the player (default `en`).
+  Downloads save them next to the video (`<name>.srt`, `<name>.bg.srt`). `ANI_CLI_WING_SUBS=0` turns wing.st off.
+- **K-dramas** (and other Asian series) are regular series here: `ani --series "queen of tears"`. They play with
+  their original audio, and wing.st usually has English subtitles for them.
 - The probe follows the stream down to real video bytes (master playlist → variant → first segment), so a dead video
   server is skipped before the player opens.
 - **Fallback in the player**: the other working sources go to mpv too. When a stream errors out, breaks off mid-film
@@ -194,9 +200,10 @@ window.
   knows none), **e** skip the ending (finishes the episode), **shift+→ / shift+←** ±85 s, **a** auto-skip on/off,
   **shift+N** auto-next on/off, **shift+F** filler skip on/off, **c** subtitle settings, **S** next source. **Auto skip** and **Auto next**
   are also buttons in the dock (right of the volume slider). Auto skip is a split button: its label toggles
-  openings/endings, its **▾** opens a dropdown with both skip switches (the ▾ is lit while filler skip is on). A **?**
-  button opens a Settings popover with all three switches and a cheat-sheet of all keys; **h** opens it too; the
-  switches are remembered between episodes. Filler episodes get a FILLER badge under the title. With auto-next on, the next episode opens by itself
+  openings/endings, its **▾** opens a dropdown with both skip switches (the ▾ is lit while filler skip is on). The
+  speed button (**1x**) opens **Settings**: tiles for the source, quality, subtitles and speed (click it to change the
+  speed), all three switches, and links to the subtitle style and the keyboard shortcuts. **?** (or **h**) opens the
+  shortcuts straight away. The switches are remembered between episodes. Filler episodes get a FILLER badge under the title. With auto-next on, the next episode opens by itself
   when one ends (or when its ending is skipped to the end); it stays quiet after the last episode. n/b close the player and open that episode; the one you left only counts as watched if you
   reached its ending.
 - **Layout (D · Combined)**: three floating pills along the bottom: playback (previous episode, -10s, play, +10s, next
@@ -210,12 +217,20 @@ window.
   command **Close Stuck Player**.
 - **Auto-hide**: the dock and the cursor hide 2.4 s after the mouse stops, also when it rests on the dock or a screen
   edge; on a button they stay 6 s, while paused 5 s.
-- **Subtitle settings**: `CC` (or the `c` key) opens a popover with track list, size, delay (**Heard it first** /
-  **Saw it first** buttons, 0.1 s a click; the value resets it), position, caption colour (7 Catppuccin colours),
+- **Menus**: styled like cinejoy's in Catppuccin Mocha: a Mantle panel with 12 px corners, a header over a divider,
+  40 px rows that light up under the mouse, a green check on the chosen one. Sub-pages have a back arrow.
+- **Subtitles**: `CC` (or the `c` key) lists Off, the delay, **Auto sync to audio** and the tracks (a language chip
+  each; a search field shows up with more than five, and the wheel scrolls a long list). **Style ›** opens the
+  **Subtitle style** page: size, delay (**Heard it first** /
+  **Saw it first** buttons, 0.1 s a click; the value resets it), auto sync, position, caption colour (7 Catppuccin colours),
   **outline** thickness, **shadow** distance and a **background** box (off, 25–100 % opacity). With the box on the outline
   becomes its padding and the shadow is off (mpv uses one colour for both). The last row, **Video bars**, picks the colour
   of the bars above and below the picture (black or a Mocha shade). Everything but the delay persists in
   `~/.local/state/ani-cli/mpv-subs.conf`.
+- **Auto sync to audio** lines the subtitle track up with the speech, once per track: ffmpeg takes 5 minutes of audio
+  from where you are and [alass](https://github.com/kaegi/alass) finds the offset that fits best, which becomes the
+  delay (shown as **Auto · +0.4 s**; the buttons still nudge it). It needs alass (`brew install alass`); without it the
+  switch says so. Picture-based subtitles (PGS / DVD) can't be synced.
 - Double-clicking the controls or a popover never toggles fullscreen (quick clicks on buttons used to); double-clicking
   the video still does.
 - **Source**: when there is more than one stream, a button left of `CC` lists them (the playing one ticked). Picking
@@ -238,7 +253,7 @@ Optional `~/.config/ani-cli/config` (`KEY=value` lines, read first; the environm
 `ANI_CLI_SKIP_INTRO`, `ANI_CLI_SKIP_TYPES`, `ANI_CLI_SKIP_FILLER`, `ANI_CLI_RESUME`, `ANI_CLI_COMPLETE_PCT`,
 `ANI_CLI_EARLY_PLAYER`, `ANI_CLI_MPV_UI`, `ANI_CLI_PAUSE_QUIT`, `ANI_CLI_DOWNLOAD_DIR`, `ANI_CLI_EXACT`,
 `ANI_CLI_CACHE_DIR`, `ANI_CLI_HIST_DIR`, `ANI_CLI_PLUS_HOME`, `ANI_CLI_MAL_*`, `ANI_CLI_ANILIST_*`,
-`ANI_CLI_LETTERBOXD_USER`, `ANI_CLI_LETTERBOXD_API_KEY`, `ANI_CLI_LETTERBOXD_API_SECRET`, `ANI_CLI_MENU`, `ANI_CLI_PREVIEW`, `ANI_CLI_FZF_THEME`, `ANI_CLI_NOTIFY_INTERVAL`, `ANI_CLI_MIRURO_URL`, `ANI_CLI_CINE_RESOLVERS`.
+`ANI_CLI_LETTERBOXD_USER`, `ANI_CLI_LETTERBOXD_API_KEY`, `ANI_CLI_LETTERBOXD_API_SECRET`, `ANI_CLI_MENU`, `ANI_CLI_PREVIEW`, `ANI_CLI_FZF_THEME`, `ANI_CLI_NOTIFY_INTERVAL`, `ANI_CLI_MIRURO_URL`, `ANI_CLI_CINE_RESOLVERS`, `ANI_CLI_SUB_LANGS`.
 
 ## Files
 - `src/` the Rust code · `ani.lua` the mpv script (skipping, position reporting, the stream hand-off) ·

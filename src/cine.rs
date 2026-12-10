@@ -223,7 +223,7 @@ fn subs_of(arr: &Value, lang: &str) -> Vec<(String, String)> {
 
 /// Solis: one hosted api that asks several stream hosts
 fn res_solis(j: &Job) -> Found {
-    let mut r = http::get(&format!("{}/api/resolve", cfg().solis_api)).ua(CINE_AGENT).header("Accept", "application/json").timeout(10.0).query("id", &j.tmdb).query("type", if j.tv { "tv" } else { "movie" });
+    let mut r = http::get(&format!("{}/api/resolve", cfg().solis_api)).ua(CINE_AGENT).header("Accept", "application/json").timeout(7.0).query("id", &j.tmdb).query("type", if j.tv { "tv" } else { "movie" });
     if j.tv {
         r = r.query("season", &j.s).query("episode", &j.e);
     }
@@ -332,7 +332,7 @@ fn res_bingr(j: &Job) -> Found {
 fn res_a11(j: &Job) -> Found {
     let cfgs = util::b64_url(b"https://a.111477.xyz/::sort=file-desc::limit=5");
     let p = if j.tv { format!("series/{}:{}:{}", j.id.trim_start_matches("tv-"), j.s, j.e) } else { format!("movie/tmdb:{}", j.tmdb) };
-    let resp = http::get(&format!("https://st.111477.xyz/config/{cfgs}/stream/{p}.json")).ua(CINE_AGENT).timeout(12.0).send();
+    let resp = http::get(&format!("https://st.111477.xyz/config/{cfgs}/stream/{p}.json")).ua(CINE_AGENT).timeout(7.0).send();
     let v = resp.as_ref().map(|r| r.json()).unwrap_or(Value::Null);
     let c: Vec<Cand> = v["streams"]
         .as_array()
@@ -353,7 +353,7 @@ fn res_a11(j: &Job) -> Found {
 /// English audio track (lang=en makes English the default) and its subtitles inside the master. Never add h=1 (1080p):
 /// it answers 403 unless the page says canPlayFHD
 fn res_vix(j: &Job) -> Found {
-    let get = |u: &str| http::get(u).ua(CINE_AGENT).referer("https://vixsrc.to/").header("Origin", "https://vixsrc.to").timeout(10.0).send();
+    let get = |u: &str| http::get(u).ua(CINE_AGENT).referer("https://vixsrc.to/").header("Origin", "https://vixsrc.to").timeout(6.0).send();
     let resp = get(&format!("https://vixsrc.to/api/{}", j.path()));
     let src = match &resp {
         Ok(r) if r.ok() => vstr(&r.json()["src"]),
@@ -378,29 +378,61 @@ fn res_vix(j: &Job) -> Found {
     (vec![c], Vec::new(), String::new())
 }
 
-/// subs2.wing.st, the subtitle index behind cinejoy: OpenSubtitles and ShowBox subtitles by TMDB id, no key. English
-/// SRT/VTT only (the MicroDVD ".sub" files have no timestamps the player can read), OpenSubtitles first: those come
-/// re-encoded to UTF-8
-fn wing_subs(j: &Job) -> Vec<String> {
+/// Vidly (vidly.pro, also behind embed.filmu.in): the server-rendered embed page carries the HLS master itself (a
+/// preload link), no api, token or key. Often 1080p with English (and other) audio tracks and English subtitles inside
+/// the master; some titles come from a proxy in 480p only, and those are left to the other sources (the search ranks by
+/// source, not quality)
+fn res_vidly(j: &Job) -> Found {
+    let resp = http::get(&format!("https://vidly.pro/{}", j.path())).ua(CINE_AGENT).timeout(8.0).send();
+    let page = match &resp {
+        Ok(r) if r.ok() => r.body.clone(),
+        _ => return (Vec::new(), Vec::new(), why(&resp)),
+    };
+    let Some(url) = page
+        .split("href=\"")
+        .skip(1)
+        .filter_map(|x| x.split('"').next())
+        .map(|x| x.replace("&amp;", "&"))
+        .find(|x| x.starts_with("https://") && x.contains(".m3u8"))
+    else {
+        return (Vec::new(), Vec::new(), "doesn't have it".into());
+    };
+    let master = http::get(&url).ua(CINE_AGENT).referer("https://vidly.pro/").timeout(6.0).text().unwrap_or_default();
+    let top = master.lines().filter(|l| l.starts_with("#EXT-X-STREAM-INF")).filter_map(crate::model::height).max().unwrap_or(0);
+    if top > 0 && top < 720 {
+        return (Vec::new(), Vec::new(), format!("only {top}p"));
+    }
+    let mut c = cand("vidly", &format!("{}p", if top > 0 { top } else { 1080 }), &url, "https://vidly.pro/");
+    c.opts = "alang=eng,en".into();
+    (vec![c], Vec::new(), String::new())
+}
+
+/// subs2.wing.st, the subtitle index behind cinejoy: OpenSubtitles and ShowBox subtitles by TMDB id in ~50
+/// languages, no key. Only the wanted languages (ANI_CLI_SUB_LANGS), SRT/VTT only (the MicroDVD ".sub" files have no
+/// timestamps the player can read), OpenSubtitles first: those come re-encoded to UTF-8. (lang, url)
+fn wing_subs(j: &Job) -> Vec<(String, String)> {
     let mut r = http::get("https://subs2.wing.st/subtitles").ua(CINE_AGENT).timeout(6.0).query("type", if j.tv { "tv" } else { "movie" }).query("tmdb", &j.tmdb);
     if j.tv {
         r = r.query("season", &j.s).query("episode", &j.e);
     }
     let v = r.json();
-    let mut l: Vec<(bool, String)> = v["subtitles"]
+    let langs = &cfg().sub_langs;
+    let mut l: Vec<(bool, String, String)> = v["subtitles"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|x| vstr(&x["language"]).starts_with("en") && matches!(vstr(&x["type"]).as_str(), "srt" | "vtt") && vstr(&x["url"]).starts_with("http"))
-        .map(|x| (vstr(&x["source"]) != "opensubs", vstr(&x["url"])))
+        .filter(|x| matches!(vstr(&x["type"]).as_str(), "srt" | "vtt") && vstr(&x["url"]).starts_with("http"))
+        .map(|x| (vstr(&x["source"]) != "opensubs", crate::model::lang2(&vstr(&x["language"])), vstr(&x["url"])))
+        .filter(|x| langs.contains(&x.1))
         .collect();
     l.sort_by_key(|x| x.0);
-    l.into_iter().map(|x| x.1).collect()
+    l.into_iter().map(|x| (x.1, x.2)).collect()
 }
 
 fn run_resolver(name: &str, j: &Job) -> Found {
     match name {
         "vix" => res_vix(j),
+        "vidly" => res_vidly(j),
         "solis" => res_solis(j),
         "cno" => res_cno(j),
         "vidrift" => res_vidrift(j),
@@ -415,7 +447,7 @@ const PICKY: &str = "demuxer-lavf-o=extension_picky=0";
 
 /// `range`: only the first that many bytes (0 = all of it)
 fn fetch(url: &str, c: &Cand, range: u64) -> Result<http::Resp, String> {
-    let r = http::get(url).ua(if c.ua.is_empty() { CINE_AGENT } else { &c.ua }).referer(&c.referer).timeout(8.0);
+    let r = http::get(url).ua(if c.ua.is_empty() { CINE_AGENT } else { &c.ua }).referer(&c.referer).timeout(6.0);
     if range > 0 { r.range(range) } else { r }.send()
 }
 
@@ -484,10 +516,13 @@ fn opts_of(c: &Cand, playlist: &str) -> String {
     o.join("|")
 }
 
-/// a stream that works is held back this long for a better-ranked source still being asked or probed
-const GRACE: std::time::Duration = std::time::Duration::from_millis(2000);
-/// the whole search gives up after this (a probe is at most three 8s requests)
-const DEADLINE: std::time::Duration = std::time::Duration::from_secs(25);
+/// a stream that works is held back this long for a better-ranked source still being asked or probed (vidly answers
+/// in 0.3-0.7 s on most days; when it is slower, a working stream now beats waiting for it)
+const GRACE: std::time::Duration = std::time::Duration::from_millis(800);
+/// streams on hosts that failed lately are probed after this, if nothing works by then
+const HELD_AFTER: std::time::Duration = std::time::Duration::from_millis(2500);
+/// the whole search gives up after this (a probe is at most three 6s requests)
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
 enum Ev {
     Res(usize, Found),
@@ -557,7 +592,10 @@ fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
             }
         }
         let resolvers_done = found.iter().all(Option::is_some);
-        if resolvers_done && probing == 0 {
+        // a host that failed lately gets its turn once the rest is done, or once HELD_AFTER has passed with nothing
+        // working yet: a slow resolver timing out must not keep a fast host that merely failed once waiting
+        let impatient = first_ok.is_none() && start.elapsed() >= HELD_AFTER && !held.is_empty();
+        if (resolvers_done && probing == 0) || impatient {
             if held.is_empty() {
                 break None;
             }
@@ -600,8 +638,9 @@ fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
             Err(_) => {}
         }
     };
-    // subtitles: when no English track is in yet, give the resolvers still asking a moment longer
-    let has_en = |found: &[Option<Found>]| found.iter().flatten().any(|f| f.1.iter().any(|(l, _)| l.starts_with("en")));
+    // subtitles: when no track in the first wanted language is in yet, give the resolvers still asking a moment longer
+    let first = cfg().sub_langs[0].clone();
+    let has_en = |found: &[Option<Found>]| found.iter().flatten().any(|f| f.1.iter().any(|(l, _)| crate::model::lang2(l) == first));
     if won.is_some() && !has_en(&found) {
         let until = Instant::now() + std::time::Duration::from_millis(1500);
         while !has_en(&found) && found.iter().any(Option::is_none) {
@@ -674,26 +713,30 @@ pub fn stream(id: &str, ep: &str) -> Result<Stream, String> {
         return Err(why.join(" · "));
     };
     let c = &cands[win];
-    // english subtitles of every resolver, the winner's first; the player takes the first one that answers
+    // subtitles in the wanted languages: the winner's own first (timed to its cut), then wing.st's (reliable, and it
+    // answers in well under a second, so this rarely waits, never past 3s from the start), then the other resolvers'
+    // (some list subtitles for titles they cannot play, on hosts that refuse bots). The player takes, per language,
+    // the first one that answers
     let wname = c.name.split('/').next().unwrap_or("");
-    let mut order: Vec<&str> = vec![wname];
-    order.extend(names.iter().map(String::as_str));
     let mut sseen = std::collections::HashSet::new();
     let mut sub_cands = Vec::new();
-    for r in order {
-        if let Some((_, f)) = found.iter().find(|(n, _)| n == r) {
-            for (lang, url) in &f.1 {
-                if lang.starts_with("en") && sseen.insert(url.clone()) {
-                    sub_cands.push(SubCand { url: url.clone(), ..Default::default() });
-                }
-            }
+    let mut add = |lang: &str, url: &str, sub_cands: &mut Vec<SubCand>| {
+        let l = crate::model::lang2(lang);
+        if cfg().sub_langs.contains(&l) && sseen.insert(url.to_string()) {
+            sub_cands.push(SubCand { url: url.to_string(), lang: l, ..Default::default() });
         }
+    };
+    let of = |r: &str| found.iter().find(|(n, _)| n == r).map(|(_, f)| f.1.clone()).unwrap_or_default();
+    for (lang, url) in of(wname) {
+        add(&lang, &url, &mut sub_cands);
     }
-    // then wing.st's; it answers in well under a second, so this rarely waits (and never past 3s from the start)
     let left = std::time::Duration::from_secs(3).saturating_sub(wing_since.elapsed());
-    for url in wrx.recv_timeout(left).unwrap_or_default() {
-        if sseen.insert(url.clone()) {
-            sub_cands.push(SubCand { url, ..Default::default() });
+    for (lang, url) in wrx.recv_timeout(left).unwrap_or_default() {
+        add(&lang, &url, &mut sub_cands);
+    }
+    for r in names.iter().filter(|n| n.as_str() != wname) {
+        for (lang, url) in of(r) {
+            add(&lang, &url, &mut sub_cands);
         }
     }
     // fallbacks: every other stream that did not fail its probe, in preference order
@@ -705,7 +748,71 @@ pub fn stream(id: &str, ep: &str) -> Result<Stream, String> {
         .take(8)
         .map(|(_, x)| Alt { link: x.url.clone(), referer: x.referer.clone(), hdr: String::new(), ua: x.ua.clone(), opts: opts_of(x, ""), note: x.name.clone() })
         .collect();
-    Ok(Stream { links: links_of(c, &playlist), referer: c.referer.clone(), ua: c.ua.clone(), opts: opts_of(c, &playlist), sub_cands, note: c.name.clone(), alts, ..Default::default() })
+    let hls = trim_master(&playlist, &c.url, &cfg().sub_langs);
+    Ok(Stream { links: links_of(c, &playlist), referer: c.referer.clone(), ua: c.ua.clone(), opts: opts_of(c, &playlist), sub_cands, note: c.name.clone(), alts, hls, ..Default::default() })
+}
+
+/// the attributes of an HLS tag line ("#EXT-X-MEDIA:TYPE=AUDIO,URI=\"a,b.m3u8\"" → [("TYPE","AUDIO"), ("URI","a,b.m3u8")])
+fn hls_attrs(line: &str) -> Vec<(String, String)> {
+    let body = line.split_once(':').map(|x| x.1).unwrap_or("");
+    let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
+    for ch in body.chars().chain(std::iter::once(',')) {
+        match ch {
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                if let Some((k, v)) = cur.split_once('=') {
+                    out.push((k.trim().to_string(), v.trim().to_string()));
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    out
+}
+
+/// mpv's HLS reader opens every rendition a master lists before the first frame: each subtitle playlist, each audio
+/// playlist and the first segments of every audio track, one after another. vidly lists 25 subtitle and 18 audio
+/// languages, 40+ requests: seconds, and on a slow host 10 and more. mpv gets a copy with only what it will play:
+/// the best video variant, the default and English audio, and the subtitles in ANI_CLI_SUB_LANGS, every url made
+/// absolute. "" when there is nothing to leave out
+fn trim_master(text: &str, base: &str, sub_langs: &[String]) -> String {
+    if !text.contains("#EXT-X-MEDIA") || !text.contains("#EXT-X-STREAM-INF") {
+        return String::new();
+    }
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let attr = |l: &str, k: &str| hls_attrs(l).into_iter().find(|(x, _)| x == k).map(|(_, v)| v).unwrap_or_default();
+    // the best variant: the tallest, then the highest bandwidth
+    let best = (0..lines.len())
+        .filter(|&i| lines[i].starts_with("#EXT-X-STREAM-INF") && lines.get(i + 1).is_some_and(|u| !u.starts_with('#')))
+        .max_by_key(|&i| (crate::model::height(lines[i]).unwrap_or(0), attr(lines[i], "BANDWIDTH").parse::<u64>().unwrap_or(0)));
+    let Some(bi) = best else { return String::new() };
+    let (agroup, sgroup) = (attr(lines[bi], "AUDIO"), attr(lines[bi], "SUBTITLES"));
+    let medias: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with("#EXT-X-MEDIA:")).collect();
+    let in_group = |l: &str, t: &str, g: &str| attr(l, "TYPE") == t && !g.is_empty() && attr(l, "GROUP-ID") == g;
+    let lang = |l: &str| crate::model::lang2(&attr(l, "LANGUAGE"));
+    let mut audio: Vec<&str> = medias.iter().copied().filter(|l| in_group(l, "AUDIO", &agroup) && (attr(l, "DEFAULT") == "YES" || lang(l) == "en")).collect();
+    if audio.is_empty() {
+        audio = medias.iter().copied().filter(|l| in_group(l, "AUDIO", &agroup)).take(1).collect();
+    }
+    let subs: Vec<&str> = medias.iter().copied().filter(|l| in_group(l, "SUBTITLES", &sgroup) && sub_langs.contains(&lang(l))).collect();
+    let kept = 1 + audio.len() + subs.len();
+    let total = medias.len() + lines.iter().filter(|l| l.starts_with("#EXT-X-STREAM-INF") || l.starts_with("#EXT-X-I-FRAME")).count();
+    if kept >= total {
+        return String::new();
+    }
+    let abs = |l: &str| match util::between(l, "URI=\"", "\"") {
+        "" => l.to_string(),
+        u => l.replacen(&format!("URI=\"{u}\""), &format!("URI=\"{}\"", crate::model::resolve(base, u)), 1),
+    };
+    let mut out: Vec<String> = lines.iter().filter(|l| l.starts_with("#EXTM3U") || l.starts_with("#EXT-X-VERSION") || l.starts_with("#EXT-X-INDEPENDENT")).map(|l| l.to_string()).collect();
+    out.extend(audio.iter().chain(&subs).map(|l| abs(l)));
+    out.extend(medias.iter().filter(|l| in_group(l, "CLOSED-CAPTIONS", &attr(lines[bi], "CLOSED-CAPTIONS"))).map(|l| abs(l)));
+    // no subtitles kept: the variant must not point at a group that is gone
+    let inf = if subs.is_empty() && !sgroup.is_empty() { lines[bi].replacen(&format!(",SUBTITLES=\"{sgroup}\""), "", 1) } else { lines[bi].to_string() };
+    out.push(inf);
+    out.push(crate::model::resolve(base, lines[bi + 1]));
+    out.join("\n") + "\n"
 }
 
 /// the master itself first (mpv picks the best variant and the default audio); single variants only when they carry
@@ -748,4 +855,41 @@ pub fn info(id: &str) -> Value {
         "background": g("background"), "logo": g("logo"), "status": g("status"),
         "seasons": seasons.len(), "episodes": vids.len(), "letterboxd": lbv
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trim_master;
+
+    const VIDLY: &str = "#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,AUDIO=\"aac\",RESOLUTION=1920x1080,SUBTITLES=\"subs\",CLOSED-CAPTIONS=NONE
+tiles.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"aac\",DEFAULT=YES,RESOLUTION=1280x720,SUBTITLES=\"subs\",CLOSED-CAPTIONS=NONE
+video_720p.m3u8
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Dansk\",LANGUAGE=\"da-dk\",URI=\"subtitles_dansk.m3u8\"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English  [CC]\",LANGUAGE=\"en-us.[CC]\",URI=\"subtitles_englishcc.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",LANGUAGE=\"cze\",NAME=\"[1] Czech\",URI=\"track_czech.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",LANGUAGE=\"eng\",NAME=\"[3] English\",DEFAULT=YES,URI=\"track_english.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",LANGUAGE=\"hin\",NAME=\"[8] Hindi, Dub\",URI=\"track_hindi.m3u8\"
+";
+
+    #[test]
+    fn trims_to_what_mpv_plays() {
+        let t = trim_master(VIDLY, "https://h.example/media/x/index.m3u8", &["en".to_string()]);
+        let b = "https://h.example/media/x/";
+        // the 1080p variant, English audio, English subtitles; urls absolute
+        assert!(t.contains(&format!("\n{b}tiles.m3u8")), "{t}");
+        assert!(!t.contains("video_720p"), "{t}");
+        assert!(t.contains(&format!("URI=\"{b}track_english.m3u8\"")), "{t}");
+        assert!(!t.contains("track_czech") && !t.contains("track_hindi"), "{t}");
+        assert!(t.contains("subtitles_englishcc") && !t.contains("subtitles_dansk"), "{t}");
+        assert!(t.starts_with("#EXTM3U\n#EXT-X-VERSION:3\n"), "{t}");
+    }
+
+    #[test]
+    fn leaves_simple_masters_alone() {
+        let plain = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1280x720\n720.m3u8\n";
+        assert_eq!(trim_master(plain, "https://h.example/a.m3u8", &["en".to_string()]), "");
+    }
 }

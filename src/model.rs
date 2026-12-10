@@ -48,12 +48,57 @@ pub struct Ep {
     pub num: String,
 }
 
-/// a subtitle another host offers: origin + referer headers ("" = none) and its url
+/// a subtitle another host offers: origin + referer headers ("" = none), its url and its language ("" = English)
 #[derive(Clone, Debug, Default)]
 pub struct SubCand {
     pub origin: String,
     pub referer: String,
     pub url: String,
+    pub lang: String,
+}
+
+impl SubCand {
+    /// the two-letter language: "en-US", "eng", "English" and "" all count as "en"
+    pub fn lang2(&self) -> String {
+        lang2(&self.lang)
+    }
+}
+
+/// a language code or name, down to its two-letter code ("" = "en")
+pub fn lang2(l: &str) -> String {
+    let l = l.trim().to_lowercase();
+    let l = l.split(['-', '_']).next().unwrap_or("");
+    match l {
+        "" | "eng" | "english" => "en".into(),
+        "bul" | "bulgarian" => "bg".into(),
+        "spa" | "spanish" => "es".into(),
+        "fre" | "fra" | "french" => "fr".into(),
+        "ger" | "deu" | "german" => "de".into(),
+        "ita" | "italian" => "it".into(),
+        "por" | "portuguese" => "pt".into(),
+        "rus" | "russian" => "ru".into(),
+        "ara" | "arabic" => "ar".into(),
+        "tur" | "turkish" => "tr".into(),
+        "kor" | "korean" => "ko".into(),
+        "jpn" | "japanese" => "ja".into(),
+        "chi" | "zho" | "chinese" => "zh".into(),
+        "dut" | "nld" | "dutch" => "nl".into(),
+        "pol" | "polish" => "pl".into(),
+        "rum" | "ron" | "romanian" => "ro".into(),
+        "gre" | "ell" | "greek" => "el".into(),
+        "srp" | "serbian" => "sr".into(),
+        "hrv" | "croatian" => "hr".into(),
+        "ind" | "indonesian" => "id".into(),
+        "vie" | "vietnamese" => "vi".into(),
+        "tha" | "thai" => "th".into(),
+        "heb" | "hebrew" => "he".into(),
+        "per" | "fas" | "persian" => "fa".into(),
+        "hin" | "hindi" => "hi".into(),
+        "may" | "msa" | "malay" => "ms".into(),
+        "fil" | "tgl" | "filipino" | "tagalog" => "tl".into(),
+        x if x.len() == 2 => x.into(),
+        x => x.chars().take(2).collect(),
+    }
 }
 
 /// everything needed to play an episode
@@ -74,6 +119,8 @@ pub struct Stream {
     pub mal_id: String,
     /// other sources, best first: the player moves on to the next one when a stream fails to open or stalls
     pub alts: Vec<Alt>,
+    /// links[0]'s HLS master cut down for mpv (see cine::trim_master); "" = play links[0] as it is
+    pub hls: String,
 }
 
 /// a fallback stream for the player

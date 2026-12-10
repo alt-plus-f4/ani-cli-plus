@@ -438,7 +438,7 @@ pub fn stream(id: &str, ep: &str, mode: &str, title_hint: &str) -> Option<Stream
             let mut l: Vec<&Value> = p["subtitles"].as_array().into_iter().flatten().filter(|x| !util::vstr(&x["file"]).is_empty() && util::vstr(&x["language"]).starts_with("en")).collect();
             l.sort_by_key(|x| x["default"] != Value::Bool(true));
             for x in l {
-                subs.push((util::vstr(&p["provider"]), SubCand { origin: util::vstr(&h["Origin"]), referer: util::vstr(&h["Referer"]), url: util::vstr(&x["file"]) }));
+                subs.push((util::vstr(&p["provider"]), SubCand { origin: util::vstr(&h["Origin"]), referer: util::vstr(&h["Referer"]), url: util::vstr(&x["file"]), lang: "en".into() }));
             }
         }
     }

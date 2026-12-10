@@ -232,7 +232,36 @@ if opts.load ~= "" then
         local touched = {} -- options a source set, put back before the next one: prop -> original value
         local cur, playing, load_timer = 0, false, nil
         local back_to = nil -- a source picked by hand that does not load: { i = the one that was playing, at = where }
-        local sub_file, subs_off = nil, false -- the fetched subtitle file: loadfile drops it, so it is added again
+        -- the fetched subtitle files ({ path, lang }, the first shown at start): loadfile drops them, so they are added
+        -- again after every switch, with the language that was on (or none, if subtitles were off)
+        local sub_files, subs_off, sub_lang = {}, false, nil
+        local lang_names = { en = "English", bg = "Bulgarian", es = "Spanish", fr = "French", de = "German", it = "Italian",
+            pt = "Portuguese", ru = "Russian", ar = "Arabic", tr = "Turkish", ko = "Korean", ja = "Japanese", zh = "Chinese",
+            nl = "Dutch", pl = "Polish", ro = "Romanian", el = "Greek", sr = "Serbian", hr = "Croatian", id = "Indonesian",
+            vi = "Vietnamese", th = "Thai", he = "Hebrew", fa = "Persian", hi = "Hindi", ms = "Malay", tl = "Filipino",
+            cs = "Czech", hu = "Hungarian", sv = "Swedish", da = "Danish", fi = "Finnish", no = "Norwegian", uk = "Ukrainian" }
+        local function add_subs()
+            local have = {}
+            for _, t in ipairs(mp.get_property_native("track-list") or {}) do
+                if t.type == "sub" and t["external-filename"] then have[t["external-filename"]] = true end
+            end
+            local want = sub_lang or (sub_files[1] and sub_files[1].lang)
+            for _, s in ipairs(sub_files) do
+                if not have[s.path] then
+                    local on = not subs_off and s.lang == want
+                    mp.commandv("sub-add", s.path, on and "select" or "auto", lang_names[s.lang] or s.lang:upper(), s.lang)
+                end
+            end
+        end
+        local function parse_subs(text)
+            local l = {}
+            for line in text:gmatch("[^\n]+") do
+                local p, lang = line:match("^(.-)\t(%S+)$")
+                if not p then p, lang = line, "en" end -- a plain path: the old one-file format
+                if p ~= "" then l[#l + 1] = { path = p, lang = lang } end
+            end
+            return l
+        end
         local names = {}
         for i, sv in ipairs(srcs) do names[i] = ((sv.note or "") ~= "" and sv.note or ("Source " .. i)):gsub("^miruro: ", "") end
         mp.set_property_native("user-data/ani/sources", names)
@@ -289,12 +318,7 @@ if opts.load ~= "" then
             playing = true
             back_to = nil
             if load_timer then load_timer:kill() end
-            if sub_file then
-                for _, t in ipairs(mp.get_property_native("track-list") or {}) do
-                    if t.type == "sub" and t["external-filename"] == sub_file then return end
-                end
-                mp.commandv("sub-add", sub_file, subs_off and "auto" or "select", "Subtitles", "en")
-            end
+            if #sub_files > 0 then add_subs() end
         end)
         -- switching by hand: the same moment (and pause state) on another source
         local function switch(i)
@@ -302,6 +326,8 @@ if opts.load ~= "" then
             local at = mp.get_property_number("time-pos") or (last_pos > 0 and last_pos or nil)
             if playing then back_to = { i = cur, at = at } end
             subs_off = mp.get_property("sid") == "no"
+            local cur_sub = mp.get_property_native("current-tracks/sub")
+            if cur_sub and cur_sub.lang then sub_lang = cur_sub.lang end
             set_state("loading", "Switching to " .. names[i] .. "…")
             mp.osd_message("Switching to " .. names[i] .. "…", 3)
             open(i, at, true)
@@ -319,8 +345,8 @@ if opts.load ~= "" then
                 sub_timer:kill()
                 -- added now if the video is up, else by the file-loaded handler above (and again after every switch)
                 if sb and sb ~= "" then
-                    sub_file = sb
-                    if mp.get_property_native("time-pos") ~= nil then mp.commandv("sub-add", sb, "select", "Subtitles", "en") end
+                    sub_files = parse_subs(sb)
+                    if mp.get_property_native("time-pos") ~= nil then add_subs() end
                 end
             end
         end)

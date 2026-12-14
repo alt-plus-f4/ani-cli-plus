@@ -141,10 +141,13 @@ Install: `install.sh --raycast`, or `cd raycast && npm install && npm run dev`, 
 - Search, details and episode lists come from [Cinemeta](https://v3-cinemeta.strem.io) (Stremio's public catalog, no
   API key). Ids look like `mv-tt1160419` (movie) and `tv-tt0903747` (series). Series episodes are numbered straight
   through the seasons, so next / previous, auto-next, continue, resume and `--notify` work as for anime.
-- Streams: several resolvers are asked at once, every stream they return is probed in parallel and the first that
-  answers (in preference order) plays: **vidly** ([vidly.pro](https://vidly.pro), often 1080p with several audio
-  languages, English picked; 480p-only titles are skipped), **cno**, **vix** ([vixsrc](https://vixsrc.to), 720p, English audio picked),
-  **Solis**, then **111477** (raw remux files, last resort). `ANI_CLI_CINE_RESOLVERS="vix cno"` changes the order;
+- Streams: several resolvers are asked at once, every stream they return is probed in parallel and the best-ranked
+  one that answers plays: **vidly** ([vidly.pro](https://vidly.pro), often 1080p with several audio
+  languages, English picked; 480p-only titles are skipped), **vix** ([vixsrc](https://vixsrc.to), 720p, English audio
+  picked), **rive** (rivestream's scraper api, from lobster's v5 branch: its sub-providers electra, fortress, citadel,
+  primevids, astron, kismet, lumen and arcturus are sources of their own, `rive/electra` and so on; its relay is over
+  quota most of the day, so the real hosts are asked with the headers the api names), **cno**, **Solis**, then
+  **111477** (raw remux files, last resort). `ANI_CLI_CINE_RESOLVERS="vix rive"` picks the sources;
   `vidrift` and `bingr` still exist but are off by default (both sit behind Cloudflare's bot check now). Hosts that
   failed lately are held back, but only until 2.5 s have passed with nothing working (a host that failed once is
   often fine again); a source that just doesn't have a title doesn't count as failed.
@@ -164,12 +167,30 @@ Install: `install.sh --raycast`, or `cd raycast && npm install && npm run dev`, 
 - Which hosts to use was taken from [Dhairya3391/kari](https://github.com/Dhairya3391/kari); vixsrc's flow from
   [Inside4ndroid/TMDB-Embed-API](https://github.com/Inside4ndroid/TMDB-Embed-API).
 
+## Fastest source
+- Every stream search records, per source, how long it took to a working stream, whether it had the title, and
+  failures. The next search asks the sources fastest-reliable first (a copy below 1080p and the remux hosts carry a
+  handicap), so the quickest good source wins close calls. Anime: Miruro's servers and ZokoAnime are ranked the same
+  way. `ANI_CLI_SOURCE_ORDER=fixed` keeps your own order.
+- A title remembers what worked: its streams for 6 hours (`ANI_CLI_SOURCE_CACHE_TTL`, minutes) and the winning source
+  for 30 days. The next play probes those first and starts as soon as they still answer.
+- `ani --sources` shows the ranking; `ani --sources test` measures every movie source on a few top titles first.
+- `ani --prewarm [movies|series|all] [N]` finds and remembers working streams ahead of time for the top N popular and
+  newest titles (Cinemeta's top and this-year lists; a series gets its first and newest episode). Set
+  `ANI_CLI_PREWARM=1` (and optionally `ANI_CLI_PREWARM_COUNT`, `ANI_CLI_PREWARM_KIND`) in the config file to run it
+  with the hourly `--notify` job. Raycast shows that list (Popular & New) before you type.
+- Streams whose video is hidden inside image files (a PNG/WebP header in front of the video) are skipped: mpv can't
+  play them.
+
 ## Providers
 `--provider miruro|hianime` (or `ANI_CLI_PROVIDER`, or the Raycast preference) picks where anime comes from; **miruro**
 is the default. Every id remembers its provider (`miruro-<anilist id>` or the old HiAnime slug), so history keeps
 working whichever is active; old entries move to the active provider when the show has the very same title there.
 Miruro's servers are all probed at once and the best that answers plays; the others go to mpv as fallbacks and can be
-picked by hand there. `ANI_CLI_MIRURO_URL` overrides the address.
+picked by hand there. `ANI_CLI_MIRURO_URL` overrides the address (default `https://miruro.cx`; `miruro.to` and
+`miruro.tv` are mirrors). **ZokoAnime** (the player behind hianime, asked straight by MAL id, 1080p, soft subtitles and
+dub) is raced alongside, and plays on its own when Miruro is down; `ANI_CLI_ZOKO=0` turns it off. HiAnime moved to
+hianime.fm.
 
 ## Downloads
 `-d` saves instead of playing, at the chosen quality and sub/dub: movies as `~/Downloads/ani/Movie (Year).mp4`, episodes
@@ -244,7 +265,7 @@ window.
 - Loaded with `--config-dir`, so `~/.config/mpv` is untouched; skip/resume/tracking keep working. `ANI_CLI_MPV_UI=0` turns it off.
 
 ## JSON commands (Raycast and scripts)
-`--search-json Q` · `--episodes-json ID` · `--history-json` · `--info-json TITLE` · `--mal-json TITLE [--fresh]` ·
+`--sources-json` · `--top-json [movies|series|all]` · `--search-json Q` · `--episodes-json ID` · `--history-json` · `--info-json TITLE` · `--mal-json TITLE [--fresh]` ·
 `--cine-json ID` · `--letterboxd-json [diary|watchlist]` · `--letterboxd-resolve SLUG` · `--mal-list-json [status]` ·
 `--mark ID -e EP [--upto] [--unmark] [--mal-id N]` · `--mal-rate ID SCORE` · `--mal-status ID STATUS` ·
 `--skip-filler [on|off]` · `--kill-player` · `--review-json` / `--review-set` · `--setup-json` / `--setup-set` ·
@@ -257,7 +278,8 @@ Optional `~/.config/ani-cli/config` (`KEY=value` lines, read first; the environm
 `ANI_CLI_SKIP_INTRO`, `ANI_CLI_SKIP_TYPES`, `ANI_CLI_SKIP_FILLER`, `ANI_CLI_RESUME`, `ANI_CLI_COMPLETE_PCT`,
 `ANI_CLI_EARLY_PLAYER`, `ANI_CLI_MPV_UI`, `ANI_CLI_PAUSE_QUIT`, `ANI_CLI_DOWNLOAD_DIR`, `ANI_CLI_EXACT`,
 `ANI_CLI_CACHE_DIR`, `ANI_CLI_HIST_DIR`, `ANI_CLI_PLUS_HOME`, `ANI_CLI_MAL_*`, `ANI_CLI_ANILIST_*`,
-`ANI_CLI_LETTERBOXD_USER`, `ANI_CLI_LETTERBOXD_API_KEY`, `ANI_CLI_LETTERBOXD_API_SECRET`, `ANI_CLI_MENU`, `ANI_CLI_PREVIEW`, `ANI_CLI_FZF_THEME`, `ANI_CLI_NOTIFY_INTERVAL`, `ANI_CLI_MIRURO_URL`, `ANI_CLI_CINE_RESOLVERS`, `ANI_CLI_SUB_LANGS`.
+`ANI_CLI_LETTERBOXD_USER`, `ANI_CLI_LETTERBOXD_API_KEY`, `ANI_CLI_LETTERBOXD_API_SECRET`, `ANI_CLI_MENU`, `ANI_CLI_PREVIEW`, `ANI_CLI_FZF_THEME`, `ANI_CLI_NOTIFY_INTERVAL`, `ANI_CLI_MIRURO_URL`, `ANI_CLI_CINE_RESOLVERS`, `ANI_CLI_SUB_LANGS`, `ANI_CLI_SOURCE_ORDER`, `ANI_CLI_SOURCE_CACHE_TTL`,
+`ANI_CLI_PREWARM`, `ANI_CLI_PREWARM_COUNT`, `ANI_CLI_PREWARM_KIND`, `ANI_CLI_ZOKO`, `ANI_CLI_NO_STATS`.
 
 ## Files
 - `src/` the Rust code · `ani.lua` the mpv script (skipping, position reporting, the stream hand-off) ·

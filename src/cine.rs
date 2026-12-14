@@ -164,6 +164,8 @@ struct Cand {
     referer: String,
     ua: String,
     opts: String,
+    /// an Origin header the host wants ("" = none)
+    origin: String,
 }
 
 /// (streams, subtitles (lang, url), why there are no streams)
@@ -191,7 +193,7 @@ fn why(r: &Result<http::Resp, String>) -> String {
 }
 
 fn cand(name: &str, q: &str, url: &str, referer: &str) -> Cand {
-    Cand { name: name.into(), quality: q.into(), url: url.into(), referer: referer.into(), ua: String::new(), opts: String::new() }
+    Cand { name: name.into(), quality: q.into(), url: url.into(), referer: referer.into(), ua: String::new(), opts: String::new(), origin: String::new() }
 }
 
 struct Job {
@@ -200,6 +202,9 @@ struct Job {
     tv: bool,
     s: String,
     e: String,
+    /// streams that worked for this title lately (crate::sources), probed first as the source "saved"
+    saved: Vec<Cand>,
+    saved_subs: Vec<(String, String)>,
 }
 
 impl Job {
@@ -248,6 +253,7 @@ fn res_solis(j: &Job) -> Found {
             referer: vstr(&s["referer"]),
             ua: vstr(&s["userAgent"]),
             opts,
+            origin: String::new(),
         });
     }
     let mut subs: Vec<Value> = v["subtitles"].as_array().cloned().unwrap_or_default();
@@ -439,10 +445,114 @@ fn wing_subs(j: &Job) -> Vec<(String, String)> {
     l.into_iter().map(|x| (x.1, x.2)).collect()
 }
 
+/// percent-decoding of a url query value ('+' is a space)
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%' && i + 3 <= b.len()).then(|| std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        match (b[i], hex) {
+            (_, Some(v)) => {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+            (b'+', _) => out.push(b' '),
+            (c, _) => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(url: &str, key: &str) -> String {
+    let q = url.split_once('?').map(|x| x.1).unwrap_or("");
+    q.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| pct_decode(v))).unwrap_or_default()
+}
+
+/// rivestream hands out its links through a relay (proxy.nimuda.top: "/m3u8?url=…&headers={json}", "/proxy?url=…",
+/// "/?destination=…") that is over its daily quota most of the day. The link names the real host and the headers
+/// it wants, so the host is asked directly with those: (url, user agent, referer, origin)
+fn rive_unwrap(u: &str) -> (String, String, String, String) {
+    if crate::miruro::host_of(u) != "proxy.nimuda.top" {
+        return (u.to_string(), String::new(), "https://www.rivestream.app/".into(), String::new());
+    }
+    let real = match query_param(u, "url") {
+        x if x.is_empty() => query_param(u, "destination"),
+        x => x,
+    };
+    let h: Value = serde_json::from_str(&query_param(u, "headers")).unwrap_or(Value::Null);
+    let g = |k: &str| h.as_object().and_then(|o| o.iter().find(|(x, _)| x.eq_ignore_ascii_case(k))).map(|(_, v)| vstr(v)).unwrap_or_default();
+    (real, g("User-Agent"), g("Referer"), g("Origin"))
+}
+
+/// the rivestream sub-providers asked, fastest with 1080p and subtitles first (lobster's v5 branch). Left out: ridge
+/// (vidly, asked on its own), horizon (its segments fail), primetime and faye (video wrapped in images), asiacloud (its segment relay answers 429 to players), and
+/// the ones that answer null for everything
+const RIVE: &[&str] = &["electra", "fortress", "citadel", "primevids", "astron", "kismet", "lumen", "arcturus"];
+
+/// rivestream's scraper api (scrapper.rivestream.app), one sub-provider (`p`), keyed by TMDB id. Every
+/// sub-provider is a source of its own ("rive/electra", …), so each is probed as soon as it answers and ranked by
+/// its own speed
+fn res_rive(j: &Job, p: &str) -> Found {
+    let mut r = http::get("https://scrapper.rivestream.app/api/provider").ua(CINE_AGENT).header("Accept", "application/json").timeout(6.0).query("provider", p).query("id", &j.tmdb).query("cb", &(util::now() / 3000).to_string());
+    if j.tv {
+        r = r.query("season", &j.s).query("episode", &j.e);
+    }
+    let resp = r.send();
+    let v = resp.as_ref().map(|r| r.json()).unwrap_or(Value::Null);
+    let d = &v["data"];
+    let (mut c, mut subs) = (Vec::new(), Vec::new());
+    for s in d["sources"].as_array().into_iter().flatten() {
+        // "1080p | English", "720p | Tamil", "4K", "HLS": other languages' dubs are left out
+        let ql = vstr(&s["quality"]);
+        let (q, lang) = ql.split_once('|').map(|(a, b)| (a.trim().to_string(), b.trim().to_lowercase())).unwrap_or((ql.trim().to_string(), String::new()));
+        if !lang.is_empty() && !lang.starts_with("en") && lang != "original" {
+            continue;
+        }
+        let (url, ua, referer, origin) = rive_unwrap(&vstr(&s["url"]));
+        if !url.starts_with("http") {
+            continue;
+        }
+        let q = q.to_lowercase();
+        let quality = if q == "4k" { "2160p".to_string() } else if q.len() > 1 && q.ends_with('p') && q[..q.len() - 1].chars().all(|x| x.is_ascii_digit()) { q } else { "1080p".into() };
+        let opts = if vstr(&s["format"]) == "mp4" { String::new() } else { PICKY.to_string() };
+        c.push(Cand { name: format!("rive/{p}"), quality, url, referer, ua, opts, origin });
+    }
+    // whole mp4 files (arcturus): 1080p, 720p, then 4K (60 Mbps stutters over a home line), like a11
+    if c.iter().all(|x| x.opts.is_empty()) {
+        c.sort_by_key(|x| match x.quality.as_str() { "1080p" => 0, "720p" => 1, "2160p" => 2, _ => 3 });
+    }
+    // subtitles the player can fetch without special headers
+    for cap in d["captions"].as_array().into_iter().flatten() {
+        let (url, _, referer, origin) = rive_unwrap(&vstr(&cap["file"]));
+        if !url.starts_with("http") || !origin.is_empty() || (!referer.is_empty() && referer != "https://www.rivestream.app/") {
+            continue;
+        }
+        let label = vstr(alt(&[&cap["language"], &cap["label"]]));
+        subs.push((label.split(" - ").next().unwrap_or("").trim().to_string(), url.replace(' ', "%20")));
+    }
+    let w = if c.is_empty() { why(&resp) } else { String::new() };
+    (c, subs, w)
+}
+
+/// the configured sources with "rive" spelled out as its sub-providers
+fn expand(names: &[String]) -> Vec<String> {
+    names.iter().flat_map(|n| if n == "rive" { RIVE.iter().map(|p| format!("rive/{p}")).collect() } else { vec![n.clone()] }).collect()
+}
+
+/// the source names `ani --sources` lists
+pub fn source_names() -> Vec<String> {
+    expand(&cfg().resolvers)
+}
+
 fn run_resolver(name: &str, j: &Job) -> Found {
     match name {
+        "saved" => (j.saved.clone(), j.saved_subs.clone(), String::new()),
         "vix" => res_vix(j),
         "vidly" => res_vidly(j),
+        n if n.starts_with("rive/") => res_rive(j, &n[5..]),
         "solis" => res_solis(j),
         "cno" => res_cno(j),
         "vidrift" => res_vidrift(j),
@@ -459,7 +569,7 @@ const PICKY: &str = "demuxer-lavf-o=extension_picky=0,seg_max_retry=3";
 
 /// `range`: only the first that many bytes (0 = all of it)
 fn fetch(url: &str, c: &Cand, range: u64) -> Result<http::Resp, String> {
-    let r = http::get(url).ua(if c.ua.is_empty() { CINE_AGENT } else { &c.ua }).referer(&c.referer).timeout(6.0);
+    let r = http::get(url).ua(if c.ua.is_empty() { CINE_AGENT } else { &c.ua }).referer(&c.referer).header("Origin", &c.origin).timeout(6.0);
     if range > 0 { r.range(range) } else { r }.send()
 }
 
@@ -522,6 +632,12 @@ fn probe(c: &Cand) -> Result<(String, Option<u32>), String> {
         if !r.ok() || r.body.is_empty() {
             return Err(format!("video server: {}", why(&Ok(r))));
         }
+        // video hidden inside an image file (a 1x1 PNG header in front of the stream): browsers' players cut it off,
+        // mpv can't read it. Hosts that only name their segments .png still send plain video, and pass
+        let head: String = r.body.chars().take(48).collect();
+        if head.contains("PNG\r\n") || head.contains("IHDR") || head.starts_with("GIF8") || head.contains("JFIF") || (head.starts_with("RIFF") && head.contains("WEBP")) {
+            return Err("video server: segments wrapped in images (not playable in mpv)".into());
+        }
         if let (Some((len, _)), Some(size)) = (pick, r.size) {
             if *len > 1.0 && size > 1024 {
                 kbps = Some((size as f64 * 8.0 / len / 1000.0) as u32);
@@ -572,6 +688,17 @@ struct Gathered {
     fails: Vec<(String, String)>,
     /// (index into cands, playlist)
     won: Option<(usize, String)>,
+    /// the resolver of every stream in `cands`
+    from: Vec<String>,
+    /// the streams whose probe worked (indexes into cands)
+    working: Vec<usize>,
+    /// how each resolver did, for crate::sources
+    outcomes: Vec<(String, crate::sources::Outcome)>,
+}
+
+/// the tallest variant a master lists (0 when it is not a master)
+fn top_height(playlist: &str) -> u32 {
+    playlist.lines().filter(|l| l.starts_with("#EXT-X-STREAM-INF")).filter_map(crate::model::height).max().unwrap_or(0)
 }
 
 /// every resolver at once; each stream is probed the moment its resolver answers (not once all of them have), so a
@@ -602,6 +729,8 @@ fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
     let mut probing = 0usize;
     let mut seen = std::collections::HashSet::new();
     let (start, mut first_ok) = (Instant::now(), None::<Instant>);
+    // per resolver: when its first stream worked (ms) and how tall it was
+    let mut ok_at: Vec<Option<(u64, u32)>> = vec![None; names.len()];
     // the best-ranked working stream that is not a poor copy, and whether a better-ranked one may still turn up; with
     // only poor copies working, the best-ranked of those, held back while anything else is still being asked
     let best = |found: &[Option<Found>], cands: &[(usize, Cand)], state: &[Option<Result<String, String>>], rate: &[Option<u32>], held: &[usize]| {
@@ -668,9 +797,17 @@ fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
             Ok(Ev::Probe(k, r)) => {
                 probing -= 1;
                 match &r {
-                    Ok((_, kbps)) => {
+                    Ok((pl, kbps)) => {
                         first_ok.get_or_insert_with(Instant::now);
                         rate[k] = *kbps;
+                        let ri = cands[k].0;
+                        if ok_at[ri].is_none() {
+                            let h = match top_height(pl) {
+                                0 => cands[k].1.quality.trim_end_matches('p').parse().unwrap_or(0),
+                                h => h,
+                            };
+                            ok_at[ri] = Some((start.elapsed().as_millis() as u64, h));
+                        }
                         if std::env::var_os("ANI_CLI_PROBE_LOG").is_some() {
                             eprintln!("probe {:.1}s {}: {}", start.elapsed().as_secs_f64(), cands[k].1.name, kbps.map(|x| format!("{x} kbps")).unwrap_or("? kbps".into()));
                         }
@@ -698,6 +835,33 @@ fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
             }
         }
     }
+    use crate::sources::Outcome;
+    let elapsed = start.elapsed().as_millis() as u64;
+    let outcomes = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let mine: Vec<usize> = (0..cands.len()).filter(|&k| cands[k].0 == i).collect();
+            let o = if let Some((ms, h)) = ok_at[i] {
+                Outcome::Ok(ms, h)
+            } else if let Some(f) = &found[i] {
+                let errs: Vec<&String> = mine.iter().filter_map(|&k| state[k].as_ref().and_then(|r| r.as_ref().err())).collect();
+                if mine.iter().any(|&k| state[k].is_none()) {
+                    Outcome::Slower(elapsed)
+                } else if (f.0.is_empty() && (f.2.is_empty() || f.2.contains("doesn't have it") || f.2.starts_with("only "))) || (!errs.is_empty() && errs.iter().all(|e| e.ends_with("doesn't have it"))) {
+                    Outcome::Miss
+                } else {
+                    Outcome::Fail
+                }
+            } else if won.is_some() {
+                Outcome::Slower(elapsed)
+            } else {
+                Outcome::Fail
+            };
+            (n.clone(), o)
+        })
+        .filter(|(n, _)| n != "saved")
+        .collect();
     let fails = cands.iter().zip(&state).filter_map(|((_, c), s)| match s {
         Some(Err(e)) => Some((c.name.clone(), e.clone())),
         _ => None,
@@ -707,11 +871,15 @@ fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
     let mut order: Vec<usize> = (0..cands.len()).collect();
     order.sort_by_key(|&k| cands[k].0);
     let won = won.map(|k| (order.iter().position(|&x| x == k).unwrap_or(0), state[k].clone().and_then(Result::ok).unwrap_or_default()));
+    let working = order.iter().enumerate().filter(|(_, &k)| matches!(state[k], Some(Ok(_)))).map(|(i, _)| i).collect();
     Gathered {
         found: names.iter().cloned().zip(found).filter_map(|(n, f)| f.map(|f| (n, f))).collect(),
+        from: order.iter().map(|&k| names[cands[k].0].clone()).collect(),
         cands: order.into_iter().map(|k| cands[k].1.clone()).collect(),
         fails,
         won,
+        working,
+        outcomes,
     }
 }
 
@@ -728,8 +896,24 @@ pub fn stream(id: &str, ep: &str) -> Result<Stream, String> {
     } else {
         (String::new(), String::new())
     };
-    let job = std::sync::Arc::new(Job { id: id.to_string(), tmdb, tv, s, e });
-    let names = cfg().resolvers.clone();
+    // the sources by measured speed; the one that won for this title last time first, and the streams that worked
+    // then ahead of everything (they are probed like the rest, so stale ones only cost a request)
+    let bkey = crate::sources::key(id, ep);
+    let remembered = crate::sources::best(&bkey);
+    let mut names = crate::sources::rank(&source_names());
+    let (mut saved, mut saved_subs) = (Vec::new(), Vec::new());
+    if let Some(b) = &remembered {
+        if let Some(i) = names.iter().position(|n| *n == b.source) {
+            let n = names.remove(i);
+            names.insert(0, n);
+        }
+        saved = b.cands.iter().filter_map(cand_from).collect();
+        saved_subs = b.subs.clone();
+        if !saved.is_empty() {
+            names.insert(0, "saved".into());
+        }
+    }
+    let job = std::sync::Arc::new(Job { id: id.to_string(), tmdb, tv, s, e, saved, saved_subs });
     // the subtitle index is asked alongside the stream search (it is not a resolver: it has no streams to wait for)
     let (wtx, wrx) = std::sync::mpsc::channel();
     let wing_since = std::time::Instant::now();
@@ -740,17 +924,32 @@ pub fn stream(id: &str, ep: &str) -> Result<Stream, String> {
         });
     }
     let g = gather(job, &names);
-    let (found, cands, fails) = (g.found, g.cands, g.fails);
+    crate::sources::record(&g.outcomes);
+    let (found, cands, fails, from) = (g.found, g.cands, g.fails, g.from);
     let Some((win, playlist)) = g.won else {
         // "cno: doesn't have it · solis: over its daily quota · …"
-        let mut why = Vec::new();
-        for n in &names {
+        let mut why: Vec<String> = Vec::new();
+        crate::sources::forget_urls(&bkey);
+        let mut rive_seen = false;
+        for n in names.iter().filter(|n| *n != "saved") {
+            // rivestream's sub-providers: one line for all of them unless one of them had more to say
+            if n.starts_with("rive/") {
+                let f = found.iter().find(|(x, _)| x == n);
+                let quiet = f.map(|(_, f)| f.0.is_empty() && (f.2.is_empty() || f.2 == "doesn't have it")).unwrap_or(false);
+                if quiet {
+                    if !rive_seen {
+                        rive_seen = true;
+                        why.push("rive: doesn't have it".to_string());
+                    }
+                    continue;
+                }
+            }
             let w = match found.iter().find(|(x, _)| x == n) {
                 None => "no answer in time".to_string(),
                 Some((_, f)) if !f.2.is_empty() => f.2.clone(),
                 Some((_, f)) => {
-                    let base = |x: &str| x.split('/').next().unwrap_or("").to_string();
-                    let mine: Vec<&String> = fails.iter().filter(|(c, _)| base(c) == *n).map(|(_, e)| e).collect();
+                    // a stream's name is its source ("vix", "rive/electra") or the source plus its server ("solis/x")
+                    let mine: Vec<&String> = fails.iter().filter(|(c, _)| c == n || c.strip_prefix(n.as_str()).is_some_and(|r| r.starts_with('/'))).map(|(_, e)| e).collect();
                     if f.0.is_empty() { "doesn't have it".into() } else if let Some(e) = mine.first() { (*e).clone() } else { "no answer in time".into() }
                 }
             };
@@ -759,11 +958,13 @@ pub fn stream(id: &str, ep: &str) -> Result<Stream, String> {
         return Err(why.join(" · "));
     };
     let c = &cands[win];
+    // the winner's resolver ("saved" stands for the source that found it the first time)
+    let wsrc = from.get(win).cloned().unwrap_or_default();
     // subtitles in the wanted languages: the winner's own first (timed to its cut), then wing.st's (reliable, and it
     // answers in well under a second, so this rarely waits, never past 3s from the start), then the other resolvers'
     // (some list subtitles for titles they cannot play, on hosts that refuse bots). The player takes, per language,
     // the first one that answers
-    let wname = c.name.split('/').next().unwrap_or("");
+    let wname = wsrc.as_str();
     let mut sseen = std::collections::HashSet::new();
     let mut sub_cands = Vec::new();
     let mut add = |lang: &str, url: &str, sub_cands: &mut Vec<SubCand>| {
@@ -792,10 +993,28 @@ pub fn stream(id: &str, ep: &str) -> Result<Stream, String> {
         .enumerate()
         .filter(|(i, x)| *i != win && !failed.contains(&x.name))
         .take(8)
-        .map(|(_, x)| Alt { link: x.url.clone(), referer: x.referer.clone(), hdr: String::new(), ua: x.ua.clone(), opts: opts_of(x, ""), note: x.name.clone() })
+        .map(|(_, x)| Alt { link: x.url.clone(), referer: x.referer.clone(), hdr: origin_hdr(x), ua: x.ua.clone(), opts: opts_of(x, ""), note: x.name.clone() })
         .collect();
+    // remember what worked: the winner first, then the other streams whose probe worked
+    let keep: Vec<Value> = std::iter::once(win).chain(g.working.iter().copied().filter(|&i| i != win)).take(5).map(|i| cand_json(&cands[i])).collect();
+    let src = if wsrc == "saved" { remembered.as_ref().map(|b| b.source.clone()).unwrap_or_default() } else { wsrc.clone() };
+    let subs_kept: Vec<(String, String)> = sub_cands.iter().map(|s| (s.lang.clone(), s.url.clone())).collect();
+    crate::sources::remember(&bkey, &src, &keep, &subs_kept);
     let hls = trim_master(&playlist, &c.url, &cfg().sub_langs);
-    Ok(Stream { links: links_of(c, &playlist), referer: c.referer.clone(), ua: c.ua.clone(), opts: opts_of(c, &playlist), sub_cands, note: c.name.clone(), alts, hls, ..Default::default() })
+    Ok(Stream { links: links_of(c, &playlist), referer: c.referer.clone(), hdr: origin_hdr(c), ua: c.ua.clone(), opts: opts_of(c, &playlist), sub_cands, note: if wsrc == "saved" { format!("{} (remembered)", c.name) } else { c.name.clone() }, alts, hls, ..Default::default() })
+}
+
+fn origin_hdr(c: &Cand) -> String {
+    if c.origin.is_empty() { String::new() } else { format!("Origin: {}", c.origin) }
+}
+
+fn cand_json(c: &Cand) -> Value {
+    json!({ "name": c.name, "quality": c.quality, "url": c.url, "referer": c.referer, "ua": c.ua, "opts": c.opts, "origin": c.origin })
+}
+
+fn cand_from(v: &Value) -> Option<Cand> {
+    let g = |k: &str| vstr(&v[k]);
+    g("url").starts_with("http").then(|| Cand { name: g("name"), quality: g("quality"), url: g("url"), referer: g("referer"), ua: g("ua"), opts: g("opts"), origin: g("origin") })
 }
 
 /// the attributes of an HLS tag line ("#EXT-X-MEDIA:TYPE=AUDIO,URI=\"a,b.m3u8\"" → [("TYPE","AUDIO"), ("URI","a,b.m3u8")])
@@ -875,6 +1094,158 @@ fn parse_master(text: &str, base: &str) -> Vec<(String, String)> {
     links
 }
 
+// ----- top and new titles: browse, pre-warm, benchmark --------------------------------------------------------------
+
+/// a Cinemeta catalog as rows: `kind` movie|series, `cat` top|year|imdbRating, `genre` (for year: the year)
+pub fn catalog(kind: &str, cat: &str, genre: &str) -> Vec<Row> {
+    let g = if genre.is_empty() { String::new() } else { format!("/genre={}", util::uri(genre)) };
+    let f = cfg().c(&format!("search/cat-{kind}-{cat}-{}.tsv", hash_of(&g)));
+    if fresh(&f, 360) {
+        return crate::model::rows_from(&util::read(&f).unwrap_or_default());
+    }
+    let v = http::get(&format!("{}/catalog/{kind}/{cat}{g}.json", cfg().cine_api)).timeout(10.0).json();
+    let movie = kind == "movie";
+    let rows: Vec<Row> = v["metas"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| vstr(&m["id"]).starts_with("tt"))
+        .map(|m| {
+            let rel = vstr(&m["releaseInfo"]);
+            Row {
+                id: format!("{}{}", if movie { "mv-" } else { "tv-" }, vstr(&m["id"])),
+                title: util::flat(&vstr(&m["name"])),
+                poster: vstr(&m["poster"]).replacen("/poster/small/", "/poster/medium/", 1),
+                eps: if movie { "1".into() } else { String::new() },
+                desc: util::flat(&vstr(&m["description"])),
+                hint: format!("{}{}", if movie { "movie" } else { "series" }, if rel.is_empty() { String::new() } else { format!(" · {rel}") }),
+                ..Default::default()
+            }
+        })
+        .collect();
+    if !rows.is_empty() {
+        write_atomic(&f, &crate::model::rows_tsv(&rows, true));
+    }
+    rows
+}
+
+/// popular now (Cinemeta's "top") and this year's releases, without repeats: `kind` movies|series|all
+pub fn top_and_new(kind: &str, n: usize) -> Vec<Row> {
+    let year = (1970 + util::now() / 31_556_952).to_string();
+    let mut out: Vec<Row> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for k in ["movie", "series"].iter().filter(|k| kind == "all" || (kind == "movies") == (**k == "movie")) {
+        for (cat, g) in [("top", ""), ("year", year.as_str())] {
+            for r in catalog(k, cat, g).into_iter().take(n) {
+                if seen.insert(r.id.clone()) {
+                    out.push(r);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// finds and remembers a working stream for the top and newest titles ahead of time, so playing one of them starts
+/// with a stream already known to work and the fastest source for it (`ani --prewarm [movies|series|all] [N]`). A
+/// series gets its first and its newest episode. Titles warmed within half the url lifetime are skipped
+pub fn prewarm(kind: &str, n: usize, quiet: bool) {
+    let rows = top_and_new(kind, n);
+    let mut jobs: Vec<(Row, String)> = Vec::new();
+    for r in &rows {
+        let eps: Vec<String> = if r.id.starts_with("mv-") {
+            vec!["1".into()]
+        } else {
+            let l = episodes(&r.id, false);
+            let mut v: Vec<String> = l.first().into_iter().chain(l.last()).map(|e| e.num.clone()).collect();
+            v.dedup();
+            v
+        };
+        for ep in eps {
+            let fresh = crate::sources::best(&crate::sources::key(&r.id, &ep)).map(|b| !b.cands.is_empty() && util::now().saturating_sub(b.at) < crate::sources::url_ttl() * 30).unwrap_or(false);
+            if !fresh {
+                jobs.push((r.clone(), ep));
+            }
+        }
+    }
+    if !quiet {
+        crate::config::info(&format!("Warming {} streams ({} titles, {} already warm)", jobs.len(), rows.len(), rows.len().saturating_sub(jobs.iter().map(|j| &j.0.id).collect::<std::collections::HashSet<_>>().len())));
+    }
+    let jobs = std::sync::Mutex::new(jobs.into_iter());
+    let (okc, failc) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        // two at a time: more and the remux host answers 429
+        for _ in 0..2 {
+            s.spawn(|| loop {
+                let Some((r, ep)) = jobs.lock().ok().and_then(|mut j| j.next()) else { break };
+                let t = std::time::Instant::now();
+                let res = stream(&r.id, &ep);
+                let label = if r.id.starts_with("tv-") { format!("{} {}", r.title, crate::episodes::se_label(&r.id, &ep)) } else { r.title.clone() };
+                match res {
+                    Ok(st) => {
+                        okc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if !quiet {
+                            println!("  \x1b[32m✓\x1b[0m {:<44} {:<16} {:.1}s", label.chars().take(44).collect::<String>(), st.note, t.elapsed().as_secs_f64());
+                        }
+                    }
+                    Err(e) => {
+                        failc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if !quiet {
+                            println!("  \x1b[31m✗\x1b[0m {:<44} {}", label.chars().take(44).collect::<String>(), e.chars().take(90).collect::<String>());
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if !quiet {
+        crate::config::info(&format!("Warm: {} found, {} without a stream", okc.into_inner(), failc.into_inner()));
+    }
+}
+
+/// asks every source on its own for `id` episode `ep` (no remembered streams, no race): (source, Ok((ms, quality)) or
+/// Err(why)). Each result is also a sample for the ranking
+pub fn test_sources(id: &str, ep: &str) -> Vec<(String, Result<(u64, String), String>)> {
+    let Some(tmdb) = tmdb(id) else { return Vec::new() };
+    let tv = id.starts_with("tv-");
+    let (s, e) = if tv {
+        if crate::episodes::se_of(id, ep).is_none() {
+            episodes(id, false);
+        }
+        crate::episodes::se_of(id, ep).unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let job = std::sync::Arc::new(Job { id: id.to_string(), tmdb, tv, s, e, saved: Vec::new(), saved_subs: Vec::new() });
+    let names = source_names();
+    std::thread::scope(|sc| {
+        let h: Vec<_> = names
+            .iter()
+            .map(|n| {
+                let j = job.clone();
+                sc.spawn(move || {
+                    let g = gather(j, std::slice::from_ref(n));
+                    crate::sources::record(&g.outcomes);
+                    let r = match (g.won, g.outcomes.first().map(|x| &x.1)) {
+                        (Some((w, pl)), Some(crate::sources::Outcome::Ok(ms, h))) => {
+                            let h = if *h > 0 { *h } else { top_height(&pl) };
+                            Ok((*ms, if h > 0 { format!("{h}p") } else { g.cands[w].quality.clone() }))
+                        }
+                        _ => Err(match g.found.first() {
+                            Some((_, f)) if !f.2.is_empty() => f.2.clone(),
+                            Some((_, f)) if f.0.is_empty() => "doesn't have it".into(),
+                            Some(_) => g.fails.first().map(|x| x.1.clone()).unwrap_or_else(|| "no answer in time".into()),
+                            None => "no answer in time".into(),
+                        }),
+                    };
+                    (n.clone(), r)
+                })
+            })
+            .collect();
+        h.into_iter().filter_map(|x| x.join().ok()).collect()
+    })
+}
+
 /// details for Raycast: Cinemeta fields, seasons/episodes, and the Letterboxd rating (movies)
 pub fn info(id: &str) -> Value {
     let lb = crate::letterboxd::info(id);
@@ -905,7 +1276,16 @@ pub fn info(id: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::trim_master;
+    use super::{rive_unwrap, trim_master};
+
+    #[test]
+    fn unwraps_the_rive_relay() {
+        let u = "https://proxy.nimuda.top/m3u8?url=https%3A%2F%2Fimg.rousav.tech%2Fmedia%2Fx%2Findex.m3u8%3Fapi_key%3D1&headers=%7B%22User-Agent%22%3A%22Mozilla%2F5.0%20(X)%22%2C%22Origin%22%3A%22https%3A%2F%2Fvidbolt.st%22%2C%22Referer%22%3A%22https%3A%2F%2Fvidbolt.st%2F%22%7D";
+        let (url, ua, r, o) = rive_unwrap(u);
+        assert_eq!(url, "https://img.rousav.tech/media/x/index.m3u8?api_key=1");
+        assert_eq!((ua.as_str(), r.as_str(), o.as_str()), ("Mozilla/5.0 (X)", "https://vidbolt.st/", "https://vidbolt.st"));
+        assert_eq!(rive_unwrap("https://cdn2.ngcloud.app/a.m3u8").2, "https://www.rivestream.app/");
+    }
 
     const VIDLY: &str = "#EXTM3U
 #EXT-X-VERSION:3

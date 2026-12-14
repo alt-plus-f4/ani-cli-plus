@@ -18,6 +18,7 @@ mod player;
 mod review;
 mod search;
 mod setup;
+mod sources;
 mod state;
 mod trackers;
 mod util;
@@ -98,8 +99,12 @@ Accounts and setup
   --notify-install, --notify-uninstall   run that every hour
   -R, --raycast                  open the Raycast extension
   --doctor · --clear-cache · -D, --delete (history) · -l, --logview · -V, --version
+Sources
+  --sources [test|anime|cine]    which source is asked first (fastest reliable first); test = measure them now
+  --prewarm [movies|series|all] [N]   find and remember working streams for the top N and newest titles
+                                 (ANI_CLI_PREWARM=1 runs it with the hourly --notify job)
 JSON (for Raycast and scripts)
-  --search-json Q · --episodes-json ID · --history-json · --info-json T · --mal-json T [--fresh]
+  --sources-json · --top-json [movies|series|all] · --search-json Q · --episodes-json ID · --history-json · --info-json T · --mal-json T [--fresh]
   --cine-json ID · --card-json {{title,poster,kind,rating,year}} · --review-json {{id,title,mal}} · --review-set {{id,title,mal,rating,text,like,spoilers}} · --letterboxd-json [diary|watchlist] · --letterboxd-resolve SLUG · --mal-list-json [status]
   --mark ID -e EP [--upto] [--unmark] [--mal-id N] · --mal-rate ID SCORE · --mal-status ID STATUS"
     );
@@ -159,6 +164,23 @@ fn parse() -> Args {
                 let v = opt_next(i, &["diary", "watchlist"]);
                 if v.is_some() { i += 1; }
                 act(&mut a, x, vec![v.unwrap_or_default()]);
+            }
+            "--sources" | "--sources-json" => {
+                let v = opt_next(i, &["test", "anime", "cine"]);
+                if v.is_some() { i += 1; }
+                act(&mut a, x, vec![v.unwrap_or_default()]);
+            }
+            "--top-json" => {
+                let k = opt_next(i, &["movies", "series", "all"]);
+                if k.is_some() { i += 1; }
+                act(&mut a, x, vec![k.unwrap_or_else(|| "all".into())]);
+            }
+            "--prewarm" => {
+                let k = opt_next(i, &["movies", "series", "all"]);
+                if k.is_some() { i += 1; }
+                let n = argv.get(i + 1).filter(|v| v.parse::<usize>().is_ok()).cloned();
+                if n.is_some() { i += 1; }
+                act(&mut a, x, vec![k.unwrap_or_else(|| "all".into()), n.unwrap_or_else(|| "20".into())]);
             }
             "--skip-filler" => {
                 let v = opt_next(i, &["on", "off", "1", "0"]);
@@ -274,6 +296,13 @@ fn run_action(a: &Args, name: &str, v: &[String]) -> ! {
             Err(e) => die(&format!("Letterboxd: {e}")),
         },
         "--doctor" => doctor(),
+        "--sources" => sources_cmd(&arg()),
+        "--top-json" => print_json(&search::top_json(&arg())),
+        "--sources-json" => print_json(&serde_json::json!({ "cine": sources::table_json(&cine::source_names()), "anime": sources::table_json(&anime_sources()) })),
+        "--prewarm" => {
+            cine::prewarm(&v[0], v[1].parse().unwrap_or(20), false);
+            std::process::exit(0)
+        }
         "--clear-cache" => {
             let _ = std::fs::remove_dir_all(&cfg().cache);
             info("Cache cleared.");
@@ -326,7 +355,8 @@ fn doctor() -> ! {
         None => no("ani.lua / mpv-ui not found (set ANI_CLI_PLUS_HOME)"),
     }
     if util::have("yt-dlp") || util::have("ffmpeg") { ok("yt-dlp / ffmpeg (downloads)") } else { opt("yt-dlp and ffmpeg missing: no downloads") }
-    println!("\nSources\n  · anime provider: {} (miruro default, hianime available)\n  · movies & series: Cinemeta + {}", c.provider, c.resolvers.join(", "));
+    println!("\nSources\n  · anime provider: {} (miruro default, hianime available)\n  · movies & series: Cinemeta + {}", c.provider, sources::rank(&cine::source_names()).join(", "));
+    println!("  · fastest first (measured, --sources for details); remembered streams: {} min", sources::url_ttl());
     println!("\nAccounts");
     if c.mal_client_id.is_empty() { opt("ANI_CLI_MAL_CLIENT_ID not set") } else { ok("MAL client id set") }
     if c.mal_file.metadata().map(|m| m.len() > 0).unwrap_or(false) { ok("MAL logged in") } else { opt("MAL not logged in (--mal-login)") }
@@ -337,6 +367,42 @@ fn doctor() -> ! {
     if util::have("ffmpeg") { ok("ffmpeg (subtitle auto sync)") } else { opt("ffmpeg missing: no subtitle auto sync (brew install ffmpeg)") }
     if util::have("fzf") { ok("fzf (pickers with previews)") } else { opt("fzf missing: numbered prompts instead (brew install fzf)") }
     println!("\nPaths\n  history  {}\n  cache    {}\n  config   {}", c.histfile.display(), c.cache.display(), c.conf_file.display());
+    std::process::exit(0)
+}
+
+/// the anime stream sources the ranking knows (crate::sources)
+fn anime_sources() -> Vec<String> {
+    let mut l: Vec<String> = sources::stats().into_iter().map(|s| s.name).filter(|n| n.starts_with("anime/")).collect();
+    l.sort();
+    l
+}
+
+/// `ani --sources`: the ranking; `ani --sources test`: asks every movie source on its own for a few top titles first
+fn sources_cmd(what: &str) -> ! {
+    if what == "test" {
+        let titles: Vec<Row> = cine::top_and_new("movies", 3).into_iter().take(3).chain(cine::catalog("series", "top", "").into_iter().take(1)).collect();
+        for r in &titles {
+            println!("\x1b[1m{}\x1b[0m  ({})", r.title, r.hint);
+            let mut res = cine::test_sources(&r.id, "1");
+            res.sort_by_key(|(_, x)| x.as_ref().map(|(ms, _)| *ms).unwrap_or(u64::MAX));
+            for (n, x) in res {
+                match x {
+                    Ok((ms, q)) => println!("  \x1b[32m✓\x1b[0m {n:<16} {:>5.1}s  {q}", ms as f64 / 1000.0),
+                    Err(e) => println!("  \x1b[31m✗\x1b[0m {n:<16}        {}", e.chars().take(80).collect::<String>()),
+                }
+            }
+        }
+        println!();
+    }
+    if what != "anime" {
+        sources::print_table("Movies & series", &cine::source_names());
+    }
+    let a = anime_sources();
+    if what != "cine" && !a.is_empty() {
+        println!();
+        sources::print_table("Anime", &a);
+    }
+    println!("\nRemembered streams last {} min (ANI_CLI_SOURCE_CACHE_TTL); ANI_CLI_SOURCE_ORDER=fixed keeps your own order.", sources::url_ttl());
     std::process::exit(0)
 }
 

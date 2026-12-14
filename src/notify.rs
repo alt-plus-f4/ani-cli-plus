@@ -44,6 +44,12 @@ pub fn notify_user(title: &str, body: &str, open: Option<&str>) {
 /// checks every history entry for episodes newer than the one you watched last
 pub fn check_new() -> ! {
     let c = cfg();
+    // ANI_CLI_PREWARM=1 (env or the config file): keep working streams for the top and newest movies and series ready
+    // (only titles whose remembered streams are getting old are asked again)
+    if var("ANI_CLI_PREWARM").as_deref() == Some("1") {
+        let n = var("ANI_CLI_PREWARM_COUNT").and_then(|v| v.parse().ok()).unwrap_or(20);
+        crate::cine::prewarm(&var("ANI_CLI_PREWARM_KIND").unwrap_or_else(|| "all".into()), n, true);
+    }
     let hist = crate::state::history();
     if hist.is_empty() {
         die("History is empty, watch something first.");

@@ -354,7 +354,19 @@ export function SearchView({
       execute: query.length >= 2,
     },
   );
-  const all = query.length >= 2 ? (data ?? []) : [];
+  // before you type: what is popular now and this year's releases (movies and series), streams for many of them
+  // already found ahead of time by `ani --prewarm`
+  const browsing = query.length < 2 && filter !== "anime";
+  const { data: top, isLoading: topLoading } = usePromise(
+    (f: string) =>
+      aniJson<Result[]>([
+        "--top-json",
+        f === "movie" ? "movies" : f === "series" ? "series" : "all",
+      ]),
+    [filter],
+    { execute: browsing },
+  );
+  const all = query.length >= 2 ? (data ?? []) : browsing ? (top ?? []) : [];
   const results = all.filter((r) => keep(filter, r));
   const what =
     FILTERS.find((f) => f.value === filter)?.title.toLowerCase() ?? "anything";
@@ -376,7 +388,7 @@ export function SearchView({
         title: "Search failed",
         description: error.message,
       }
-    : query.length < 2
+    : query.length < 2 && results.length === 0 && !topLoading
       ? {
           icon: Icon.Video,
           title: "Search anime, movies & series",
@@ -399,7 +411,7 @@ export function SearchView({
     const kinds = [...new Set(results.map((r) => r.kind ?? "anime"))];
     return (
       <Grid
-        isLoading={isLoading}
+        isLoading={isLoading || (browsing && topLoading)}
         throttle
         filtering={false}
         columns={5}
@@ -458,7 +470,7 @@ export function SearchView({
 
   return (
     <List
-      isLoading={isLoading}
+      isLoading={isLoading || (browsing && topLoading)}
       isShowingDetail={results.length > 0}
       throttle
       filtering={false}

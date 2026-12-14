@@ -85,6 +85,15 @@ pub fn search_json(q: &str, media: &str) -> Value {
         .collect()
 }
 
+/// the top and newest movies and series (Cinemeta), in search_json's shape: Raycast shows them before you type
+pub fn top_json(which: &str) -> Value {
+    let rows = crate::cine::top_and_new(which, 30);
+    store_items(&rows);
+    rows.iter()
+        .map(|r| json!({ "id": r.id, "title": r.title, "poster": r.poster, "sub": r.sub, "dub": r.dub, "eps": r.eps, "desc": r.desc, "hint": r.hint, "kind": kind(&r.id) }))
+        .collect()
+}
+
 pub fn item_title(id: &str) -> Option<String> {
     util::read(&cfg().c(&format!("items/{id}.tsv"))).and_then(|l| l.split('\t').nth(1).map(str::to_string)).filter(|s| !s.is_empty())
 }

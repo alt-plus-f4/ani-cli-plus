@@ -1,4 +1,4 @@
-//! hianime.at (the older anime provider; history entries from it keep working).
+//! hianime (hianime.fm, was hianime.at; the older anime provider; history entries from it keep working).
 
 use crate::config::{cfg, die, HIANIME};
 use crate::http;
@@ -117,7 +117,7 @@ pub fn stream(eps: &[Ep], ep: &str, mode: &str) -> Option<Stream> {
     let playlist = fetch(&master, &referer, 10.0);
     let (links, audio) = parse_master(&playlist, &master);
     let mal_id = if mal_id.chars().all(|c| c.is_ascii_digit()) { mal_id } else { String::new() };
-    (!links.is_empty()).then(|| Stream { links, audio, sub, referer, mal_id, note: "hianime.at".into(), ..Default::default() })
+    (!links.is_empty()).then(|| Stream { links, audio, sub, referer, mal_id, note: "hianime".into(), ..Default::default() })
 }
 
 fn upto_quote(s: &str) -> &str {

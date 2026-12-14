@@ -10,7 +10,7 @@ pub const AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5
 pub const CINE_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub const ANILIST_API: &str = "https://graphql.anilist.co";
 pub const MAL_API: &str = "https://api.myanimelist.net/v2";
-pub const HIANIME: &str = "https://hianime.at";
+pub const HIANIME: &str = "https://hianime.fm";
 
 pub struct Config {
     pub cache: PathBuf,
@@ -160,10 +160,10 @@ pub fn init(provider: Option<String>, mal_fresh: bool) {
         conf_file: conf_path(),
         app_dir: find_app_dir(),
         provider: provider.unwrap_or_else(|| var_or("ANI_CLI_PROVIDER", "miruro")),
-        miruro_base: var_or("ANI_CLI_MIRURO_URL", "https://barelystarted.miruro.tv"),
+        miruro_base: var_or("ANI_CLI_MIRURO_URL", "https://miruro.cx"),
         cine_api: var_or("ANI_CLI_CINEMETA_URL", "https://v3-cinemeta.strem.io"),
         solis_api: var_or("ANI_CLI_SOLIS_URL", "https://solis-api.vercel.app"),
-        resolvers: var_or("ANI_CLI_CINE_RESOLVERS", "vidly cno vix solis a11").split_whitespace().map(str::to_string).collect(),
+        resolvers: var_or("ANI_CLI_CINE_RESOLVERS", "vidly vix rive cno solis a11").split_whitespace().map(str::to_string).collect(),
         wing_subs: var_or("ANI_CLI_WING_SUBS", "1") != "0",
         sub_langs: {
             let l: Vec<String> = var_or("ANI_CLI_SUB_LANGS", "en").split([',', ' ']).map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()).collect();

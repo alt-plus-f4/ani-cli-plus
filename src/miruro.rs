@@ -1,7 +1,7 @@
 //! Miruro (the default anime provider). The site's SvelteKit data endpoints (<page>/__data.json) answer in the
 //! "devalue" format: one flat array where every value is an index into it.
 
-use crate::config::{cfg, die};
+use crate::config::{cfg, die, var_or};
 use crate::http;
 use crate::model::{parse_master, Alt, Ep, Row, Stream, SubCand};
 use crate::util::{self, fresh, hash_of, write_atomic};
@@ -379,15 +379,73 @@ fn pick_sub(p: &Value) -> String {
     l.iter().find(|s| def(s) && en(s)).or_else(|| l.iter().find(|s| en(s))).or_else(|| l.iter().find(|s| def(s))).or(l.first()).map(|s| util::vstr(&s["file"])).unwrap_or_default()
 }
 
+/// ZokoAnime (zokoanime.video, the player behind hianime): asked straight by MAL id, no search. The page carries its
+/// data base64'd and XORed with "otaku-embed-v1". (master playlist, default subtitle .vtt) or None when it doesn't
+/// have the episode in that language
+fn zoko(mal: &str, ep: &str, mode: &str) -> Option<(String, String)> {
+    if mal.is_empty() || var_or("ANI_CLI_ZOKO", "1") == "0" {
+        return None;
+    }
+    let lang = if mode == "dub" { "dub" } else { "sub" };
+    let page = http::get(&format!("https://zokoanime.video/stream/mal/{mal}/{ep}/{lang}")).referer("https://hianime.fm/").timeout(6.0).text()?;
+    let enc = util::between(&page, "window.__P=\"", "\"");
+    if enc.is_empty() {
+        return None;
+    }
+    const KEY: &[u8] = b"otaku-embed-v1";
+    let raw: Vec<u8> = util::b64_decode(enc).iter().enumerate().map(|(i, b)| b ^ KEY[i % KEY.len()]).collect();
+    let v: Value = serde_json::from_slice(&raw).ok()?;
+    let src = util::vstr(&v["src"]);
+    if !src.starts_with("http") {
+        return None;
+    }
+    let subs: Vec<&Value> = v["subtitles"].as_array().into_iter().flatten().collect();
+    let sub = subs
+        .iter()
+        .find(|x| x["default"] == Value::Bool(true))
+        .or_else(|| subs.iter().find(|x| util::vstr(&x["lang"]).starts_with("en")))
+        .map(|x| util::vstr(&x["src"]))
+        .unwrap_or_default();
+    Some((src, sub))
+}
+
+fn zoko_cand(src: String, sub: String, mode: &str) -> Cand {
+    Cand {
+        track: if mode == "dub" { "dub".into() } else if sub.is_empty() { "sub".into() } else { "ssub".into() },
+        provider: "zoko".into(),
+        server: "zokoanime".into(),
+        origin: String::new(),
+        referer: "https://zokoanime.video/".into(),
+        sub,
+        streams: vec![("1080p".into(), src)],
+    }
+}
+
 /// episode `ep` in `mode` (sub/dub): every server of every provider is probed at once, the best that answers wins
 pub fn stream(id: &str, ep: &str, mode: &str, title_hint: &str) -> Option<Stream> {
     let al = id.trim_start_matches("miruro-");
-    let (body, show) = watch(al, ep, title_hint)?;
+    // ZokoAnime is asked alongside when the MAL id is known already (it is raced with Miruro's servers), else after
+    let known_mal = map_row(al).map(|r| r[3].clone()).unwrap_or_default();
+    let zk = {
+        let (m, e, md) = (known_mal.clone(), ep.to_string(), mode.to_string());
+        std::thread::spawn(move || zoko(&m, &e, &md))
+    };
+    let Some((body, show)) = watch(al, ep, title_hint) else {
+        // Miruro is down or doesn't have it: ZokoAnime alone
+        let (src, sub) = zk.join().ok().flatten().or_else(|| if known_mal.is_empty() { map_row(al).and_then(|r| zoko(&r[3], ep, mode)) } else { None })?;
+        let ok = http::get(&src).referer("https://zokoanime.video/").timeout(8.0).range(65536).text().is_some_and(|b| b.starts_with("#EXTM3U"));
+        if !ok {
+            return None;
+        }
+        let (links, audio) = parse_master(&http::get(&src).referer("https://zokoanime.video/").timeout(8.0).text().unwrap_or_default(), &src);
+        let links = if links.is_empty() { vec![("1080p".to_string(), src.clone())] } else { links };
+        return Some(Stream { links, audio, sub, referer: "https://zokoanime.video/".into(), note: "zokoanime".into(), ..Default::default() });
+    };
     let d = chunk(&body, "episodeNumber");
     let want: Vec<&str> = if mode == "dub" { vec!["dub"] } else { vec!["ssub", "sub"] };
     let mut tracks: Vec<&Value> = d["tracks"].as_array().into_iter().flatten().filter(|t| want.contains(&t["track"].as_str().unwrap_or(""))).collect();
     tracks.sort_by_key(|t| want.iter().position(|w| Some(*w) == t["track"].as_str()));
-    let mut cands = Vec::new();
+    let mut cands: Vec<Cand> = Vec::new();
     for t in &tracks {
         for p in t["providers"].as_array().into_iter().flatten() {
             let sub = pick_sub(p);
@@ -414,13 +472,61 @@ pub fn stream(id: &str, ep: &str, mode: &str, title_hint: &str) -> Option<Stream
             }
         }
     }
+    // hop (KickAssAnime's host) turns segments down without its Origin
+    for c in cands.iter_mut().filter(|c| c.provider == "hop" && c.origin.is_empty()) {
+        c.origin = "https://krussdomi.com".into();
+    }
+    let zk = zk.join().ok().flatten().or_else(|| if known_mal.is_empty() { zoko(&show.mal, ep, mode) } else { None });
+    if let Some((src, sub)) = zk {
+        cands.push(zoko_cand(src, sub, mode));
+    }
     if cands.is_empty() {
         return None;
     }
-    let (win, playlist) = race(&cands, |c| host_of(&c.streams[0].1), |c: Cand| {
-        let r = http::get(&c.streams[0].1).header("Origin", &c.origin).referer(&c.referer).timeout(9.0).range(98304).send().ok()?;
-        (r.ok() && r.body.starts_with("#EXTM3U")).then_some(r.body)
-    })?;
+    // within a track type (soft subs first, then hard subs), Miruro's providers by measured speed (crate::sources)
+    let names: Vec<String> = {
+        let mut v: Vec<String> = Vec::new();
+        for c in &cands {
+            let n = format!("anime/{}", c.provider);
+            if !v.contains(&n) {
+                v.push(n);
+            }
+        }
+        crate::sources::rank(&v)
+    };
+    let pos = |c: &Cand| (want.iter().position(|w| *w == c.track).unwrap_or(9), names.iter().position(|n| n[6..] == c.provider).unwrap_or(99));
+    cands.sort_by_key(|c| pos(c));
+    // every probe's time and outcome, for the ranking
+    let t0 = Instant::now();
+    let log: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<u64>)>>> = Default::default();
+    let lg = log.clone();
+    let won = race(&cands, |c| host_of(&c.streams[0].1), move |c: Cand| {
+        let r = http::get(&c.streams[0].1).header("Origin", &c.origin).referer(&c.referer).timeout(9.0).range(98304).send().ok();
+        let r = r.filter(|r| r.ok() && r.body.starts_with("#EXTM3U")).map(|r| r.body);
+        if let Ok(mut l) = lg.lock() {
+            l.push((format!("anime/{}", c.provider), r.as_ref().map(|_| t0.elapsed().as_millis() as u64)));
+        }
+        r
+    });
+    {
+        use crate::sources::Outcome;
+        let l = log.lock().map(|l| l.clone()).unwrap_or_default();
+        let ms = t0.elapsed().as_millis() as u64;
+        let samples: Vec<(String, Outcome)> = names
+            .iter()
+            .map(|n| {
+                let mine: Vec<&Option<u64>> = l.iter().filter(|(x, _)| x == n).map(|(_, t)| t).collect();
+                let o = match mine.iter().filter_map(|t| **t).min() {
+                    Some(t) => Outcome::Ok(t, 0),
+                    None if !mine.is_empty() => Outcome::Fail,
+                    None => Outcome::Slower(ms),
+                };
+                (n.clone(), o)
+            })
+            .collect();
+        crate::sources::record(&samples);
+    }
+    let (win, playlist) = won?;
     let c = &cands[win];
     let mut s = Stream {
         referer: if c.referer.is_empty() { format!("{}/", cfg().miruro_base) } else { c.referer.clone() },

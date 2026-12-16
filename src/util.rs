@@ -54,7 +54,18 @@ pub fn hash_of(s: &str) -> String {
 }
 
 pub fn read(path: &Path) -> Option<String> {
-    fs::read_to_string(path).ok()
+    // lossy: one stray non-UTF-8 byte (old shell-version titles) must not make a whole file read as missing
+    fs::read(path).ok().map(|b| String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+/// lines of a file for a read-modify-write: Some(empty) when it does not exist, None when it exists but cannot be
+/// read, so the caller skips the write instead of replacing the file with only its own row
+pub fn lines_for_edit(path: &Path) -> Option<Vec<String>> {
+    match fs::read(path) {
+        Ok(b) => Some(String::from_utf8_lossy(&b).lines().map(str::to_string).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(_) => None,
+    }
 }
 
 /// lines of a file (none when it does not exist)
@@ -64,13 +75,32 @@ pub fn lines(path: &Path) -> Vec<String> {
 
 /// writes through a temp file + rename, so another ani running at the same time never reads half a file
 pub fn write_atomic(path: &Path, data: &str) -> bool {
+    write_with_mode(path, data, None)
+}
+
+/// write_atomic for secrets: the file is 0600 from its first byte, never readable by others even for a moment
+pub fn write_private(path: &Path, data: &str) -> bool {
+    write_with_mode(path, data, Some(0o600))
+}
+
+fn write_with_mode(path: &Path, data: &str, #[allow(unused_variables)] mode: Option<u32>) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // pid + a per-process counter: threads writing the same file each get their own temp file
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
+    tmp.push(format!(".{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     let tmp = std::path::PathBuf::from(tmp);
-    match fs::File::create(&tmp).and_then(|mut f| f.write_all(data.as_bytes())) {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(m);
+    }
+    match o.open(&tmp).and_then(|mut f| f.write_all(data.as_bytes())) {
         Ok(()) => fs::rename(&tmp, path).is_ok(),
         Err(_) => {
             let _ = fs::remove_file(&tmp);
@@ -339,5 +369,33 @@ mod tests {
         assert_eq!(b64_url(b"ab"), "YWI");
         assert_eq!(b64_decode("aGVsbG8="), b"hello");
         assert!(same_ep("5", "5.0"));
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    #[test]
+    fn reads_survive_bad_utf8_and_temp_files_are_unique() {
+        let d = std::env::temp_dir().join(format!("ani-test-{}", std::process::id()));
+        let f = d.join("hist");
+        fs::create_dir_all(&d).unwrap();
+        // a missing file is an empty list to edit; a Latin-1 byte no longer reads as "no file"
+        assert_eq!(lines_for_edit(&f), Some(Vec::new()));
+        fs::write(&f, b"1\tid-1\tCaf\xe9\n2\tid-2\tOk\n").unwrap();
+        assert_eq!(lines(&f).len(), 2);
+        assert_eq!(lines_for_edit(&f).map(|l| l.len()), Some(2));
+        // many threads writing the same file at once: every write lands whole
+        std::thread::scope(|s| {
+            for i in 0..16 {
+                let f = &f;
+                s.spawn(move || assert!(write_atomic(f, &format!("{i}\n").repeat(1000))));
+            }
+        });
+        let body = fs::read_to_string(&f).unwrap();
+        assert_eq!(body.lines().count(), 1000);
+        assert!(body.lines().all(|l| l == body.lines().next().unwrap()));
+        let _ = fs::remove_dir_all(&d);
     }
 }

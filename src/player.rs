@@ -98,7 +98,7 @@ fn log_arg() -> String {
         .filter(|e| e.file_name().to_string_lossy().starts_with("mpv-"))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
-    logs.sort_by(|a, b| b.0.cmp(&a.0));
+    logs.sort_by_key(|x| std::cmp::Reverse(x.0));
     for (_, p) in logs.iter().skip(4) {
         let _ = std::fs::remove_file(p);
     }
@@ -321,6 +321,7 @@ fn spawn(c: &Ctx, args: &[String], wait: bool) -> Child {
 fn watch_state(c: &Ctx, ep: &str, s: &Stream, report: &Path, load: Option<&Path>, pid: u32) -> Value {
     json!({
         "id": c.id, "title": c.title, "ep": ep, "mode": c.mode, "quality": c.quality, "player": c.player, "no_detach": c.no_detach,
+        "resume": c.resume, "skip_intro": c.skip_intro,
         "mal_id": s.mal_id, "report": report, "load": load, "pid": pid, "referer": s.referer,
         "subs": s.sub_cands.iter().map(|x| json!({ "origin": x.origin, "referer": x.referer, "url": x.url, "lang": x.lang })).collect::<Vec<_>>(),
         "sub": s.sub,
@@ -334,11 +335,12 @@ fn start_watcher(state: &Value, report: &Path) {
     let _ = detach(Command::new(exe).arg("--_after").arg(&f)).spawn();
 }
 
-/// plays one episode. `wait`: stay until the player closes (--no-detach, and every episode but the last of a range)
-pub fn play_episode(c: &mut Ctx, ep: &str, wait: bool) {
+/// plays one episode. `in_range`: every episode but the last of a range; it waits for the player to close (as
+/// --no-detach does) and leaves the next episode to the range loop instead of n / auto-next
+pub fn play_episode(c: &mut Ctx, ep: &str, in_range: bool) {
     let app = cfg().app_dir.clone();
     let mpv = is_mpv(&c.player);
-    let wait = wait || c.no_detach;
+    let wait = in_range || c.no_detach;
     let title = media_title(c, ep);
     if var("ANI_CLI_LOG").as_deref() != Some("0") && which("logger").is_some() && !matches!(c.player.as_str(), "debug" | "download") {
         let _ = Command::new("logger").args(["-t", "ani-cli", &format!("{} {ep}", c.title)]).status();
@@ -413,12 +415,9 @@ pub fn play_episode(c: &mut Ctx, ep: &str, wait: bool) {
     let mut has_report = false;
     if !early {
         status("starting the player");
-        match c.player.as_str() {
-            "debug" => {
-                println!("All links:\n{}\nSelected link:\n{link}\nAudio:\n{}\nSubtitles:\n{}\nMAL id: {}\nSkip: {skip}\nResume: {start_s}\nSource: {}\nFallbacks:\n{}", s.links.iter().map(|l| format!("{} >{}", l.0, l.1)).collect::<Vec<_>>().join("\n"), s.audio, s.sub, s.mal_id, s.note, s.alts.iter().map(|a| format!("{} >{}", a.note, a.link)).collect::<Vec<_>>().join("\n"));
-                return;
-            }
-            _ => {}
+        if c.player.as_str() == "debug" {
+            println!("All links:\n{}\nSelected link:\n{link}\nAudio:\n{}\nSubtitles:\n{}\nMAL id: {}\nSkip: {skip}\nResume: {start_s}\nSource: {}\nFallbacks:\n{}", s.links.iter().map(|l| format!("{} >{}", l.0, l.1)).collect::<Vec<_>>().join("\n"), s.audio, s.sub, s.mal_id, s.note, s.alts.iter().map(|a| format!("{} >{}", a.note, a.link)).collect::<Vec<_>>().join("\n"));
+            return;
         }
         let mut a: Vec<String> = Vec::new();
         let p = base_name(&c.player);
@@ -461,7 +460,8 @@ pub fn play_episode(c: &mut Ctx, ep: &str, wait: bool) {
             if !s.sub.is_empty() {
                 a.push(format!("--mpv-sub-files={}", esc(&s.sub)));
             }
-            if let Some(st) = state::progress_get(&c.id, ep) {
+            // --no-resume counts for IINA too
+            if let Some(st) = c.resume.then(|| state::progress_get(&c.id, ep)).flatten() {
                 a.push(format!("--mpv-start={st}"));
             }
             if !s.ua.is_empty() {
@@ -518,7 +518,8 @@ pub fn play_episode(c: &mut Ctx, ep: &str, wait: bool) {
         }
         if early || has_report {
             let st = watch_state(c, ep, &s, &report, load.as_deref(), pid);
-            after_play(&st);
+            // inside a range the loop plays the next one: following n / auto-next here as well played it twice
+            after_play(&st, !in_range);
         }
     } else if !early && has_report {
         start_watcher(&watch_state(c, ep, &s, &report, None, pid), &report);
@@ -552,12 +553,12 @@ pub fn watcher(state_file: &Path) -> ! {
     while pid > 0 && pid_alive(pid) {
         std::thread::sleep(Duration::from_millis(700));
     }
-    after_play(&st);
+    after_play(&st, true);
     std::process::exit(0)
 }
 
-/// once the player has closed: position or watched, trackers, the next episode (n / b / auto-next)
-fn after_play(st: &Value) {
+/// once the player has closed: position or watched, trackers, and with `follow` the next episode (n / b / auto-next)
+fn after_play(st: &Value, follow: bool) {
     let s = |k: &str| util::vstr(&st[k]);
     let (id, ep, title) = (s("id"), s("ep"), s("title"));
     let report = PathBuf::from(s("report"));
@@ -609,7 +610,7 @@ fn after_play(st: &Value) {
             state::progress_set(&id, &ep, Some((&pos, &dur)));
         }
     }
-    if !act.is_empty() {
+    if follow && !act.is_empty() {
         play_neighbour(st, &act);
     }
 }
@@ -634,6 +635,15 @@ fn play_neighbour(st: &Value, act: &str) {
     if !q.is_empty() && q != "best" {
         cmd.args(["-q", &q]);
     }
+    // the flags of this run carry over to the next episode
+    if st["resume"] == Value::Bool(false) {
+        cmd.arg("--no-resume");
+    }
+    match st["skip_intro"].as_bool() {
+        Some(true) => cmd.arg("--skip"),
+        Some(false) => cmd.arg("--no-skip"),
+        None => &mut cmd,
+    };
     if st["no_detach"] == Value::Bool(true) {
         let _ = cmd.arg("--no-detach").status();
     } else {
@@ -707,12 +717,24 @@ pub fn download_episode(c: &mut Ctx, ep: &str) -> Result<PathBuf, String> {
         std::fs::create_dir_all(p).map_err(|e| format!("Could not create {}: {e}", p.display()))?;
     }
     let mut why = String::new();
+    // the subtitles download alongside the video (they used to hold it up, up to ~24 s of timeouts), and are waited
+    // for before this returns, however it returns
+    struct JoinOnDrop(Option<std::thread::JoinHandle<()>>);
+    impl Drop for JoinOnDrop {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let mut subs = JoinOnDrop(None);
     // two rounds: when every source of the first lookup fails, their hosts are noted dead (30 minutes) and the
     // stream is looked up again, which then picks other servers
     for round in 0..2 {
         let (s, link) = try_stream(c, ep)?;
         if round == 0 {
-            download_subs(&base, &s);
+            let (b, st) = (base.clone(), s.clone());
+            subs.0 = Some(std::thread::spawn(move || download_subs(&b, &st)));
         }
         let first = Alt { link, referer: s.referer.clone(), hdr: s.hdr.clone(), ua: s.ua.clone(), opts: s.opts.clone(), note: s.note.clone() };
         let srcs: Vec<Alt> = std::iter::once(first).chain(s.alts.iter().cloned()).collect();
@@ -939,7 +961,11 @@ pub fn kill_player() -> Value {
         }
     }
     if !pids.is_empty() {
-        std::thread::sleep(Duration::from_secs(2));
+        // up to 2 s for a clean exit, but done as soon as every player is gone (it used to always wait the full 2 s)
+        let t = std::time::Instant::now();
+        while t.elapsed() < Duration::from_secs(2) && pids.iter().any(|p| pid_alive(p.as_u32())) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         sys.refresh_processes(ProcessesToUpdate::Some(&pids), true);
         for pid in &pids {
             if let Some(p) = sys.process(*pid) {

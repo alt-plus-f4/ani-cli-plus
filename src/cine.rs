@@ -2,7 +2,7 @@
 //! resolvers keyed by TMDB id find the streams. ids: "mv-tt…" (a movie, one episode "1") and "tv-tt…" (a series,
 //! episodes numbered 1..N straight through the seasons; season/episode of every number in $cache/eps/<id>.se).
 
-use crate::config::{cfg, die, CINE_AGENT};
+use crate::config::{cfg, CINE_AGENT};
 use crate::http;
 use crate::model::{Alt, Ep, Row, Stream, SubCand};
 use crate::util::{self, alt, fresh, hash_of, vstr, write_atomic};
@@ -47,7 +47,7 @@ pub fn search(q: &str) -> Result<Vec<Row>, String> {
             all.push(((util::norm(&r.title) != nq) as u8, i + 1, k, r));
         }
     }
-    all.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    all.sort_by_key(|a| (a.0, a.1, a.2));
     let rows: Vec<Row> = all.into_iter().map(|x| x.3).collect();
     if !rows.is_empty() {
         write_atomic(&f, &crate::model::rows_tsv(&rows, true));
@@ -88,7 +88,9 @@ pub fn episodes(id: &str, refresh: bool) -> Vec<Ep> {
     }
     let m = meta(id, if refresh { 0 } else { 60 });
     if m.as_object().map(|o| o.is_empty()).unwrap_or(true) {
-        die(&format!("Connection error: could not load '{id}' from Cinemeta"));
+        // empty, not die(): prewarm and the source race call this from worker threads, and one bad title must
+        // not end the whole run. Interactive callers report "Could not load the episode list"
+        return Vec::new();
     }
     if id.starts_with("mv-") {
         let y = vstr(&m["year"]);
@@ -692,6 +694,8 @@ struct Gathered {
     from: Vec<String>,
     /// the streams whose probe worked (indexes into cands)
     working: Vec<usize>,
+    /// the streams whose probe failed (indexes into cands)
+    failed: Vec<usize>,
     /// how each resolver did, for crate::sources
     outcomes: Vec<(String, crate::sources::Outcome)>,
 }
@@ -812,8 +816,9 @@ fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
                             eprintln!("probe {:.1}s {}: {}", start.elapsed().as_secs_f64(), cands[k].1.name, kbps.map(|x| format!("{x} kbps")).unwrap_or("? kbps".into()));
                         }
                     }
-                    // a source that just doesn't have this title is not a dead host
-                    Err(e) if !e.ends_with("doesn't have it") => crate::miruro::dead_note(&crate::miruro::host_of(&cands[k].1.url)),
+                    // a source that just doesn't have this title is not a dead host, and neither is one whose remembered
+                    // ("saved") url has merely expired: that only says the old token ran out
+                    Err(e) if !e.ends_with("doesn't have it") && names[cands[k].0] != "saved" => crate::miruro::dead_note(&crate::miruro::host_of(&cands[k].1.url)),
                     Err(_) => {}
                 }
                 state[k] = Some(r.map(|x| x.0));
@@ -872,6 +877,7 @@ fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
     order.sort_by_key(|&k| cands[k].0);
     let won = won.map(|k| (order.iter().position(|&x| x == k).unwrap_or(0), state[k].clone().and_then(Result::ok).unwrap_or_default()));
     let working = order.iter().enumerate().filter(|(_, &k)| matches!(state[k], Some(Ok(_)))).map(|(i, _)| i).collect();
+    let failed = order.iter().enumerate().filter(|(_, &k)| matches!(state[k], Some(Err(_)))).map(|(i, _)| i).collect();
     Gathered {
         found: names.iter().cloned().zip(found).filter_map(|(n, f)| f.map(|f| (n, f))).collect(),
         from: order.iter().map(|&k| names[cands[k].0].clone()).collect(),
@@ -879,6 +885,7 @@ fn gather(job: std::sync::Arc<Job>, names: &[String]) -> Gathered {
         fails,
         won,
         working,
+        failed,
         outcomes,
     }
 }
@@ -987,11 +994,11 @@ pub fn stream(id: &str, ep: &str) -> Result<Stream, String> {
         }
     }
     // fallbacks: every other stream that did not fail its probe, in preference order
-    let failed: std::collections::HashSet<String> = fails.iter().map(|(n, _)| n.clone()).collect();
+    // by index, not name: several streams share a name (a11 gives up to five), and one failing hid all of them
     let alts = cands
         .iter()
         .enumerate()
-        .filter(|(i, x)| *i != win && !failed.contains(&x.name))
+        .filter(|(i, _)| *i != win && !g.failed.contains(i))
         .take(8)
         .map(|(_, x)| Alt { link: x.url.clone(), referer: x.referer.clone(), hdr: origin_hdr(x), ua: x.ua.clone(), opts: opts_of(x, ""), note: x.name.clone() })
         .collect();
@@ -1176,8 +1183,7 @@ pub fn prewarm(kind: &str, n: usize, quiet: bool) {
     std::thread::scope(|s| {
         // two at a time: more and the remux host answers 429
         for _ in 0..2 {
-            s.spawn(|| loop {
-                let Some((r, ep)) = jobs.lock().ok().and_then(|mut j| j.next()) else { break };
+            s.spawn(|| while let Some((r, ep)) = jobs.lock().ok().and_then(|mut j| j.next()) {
                 let t = std::time::Instant::now();
                 let res = stream(&r.id, &ep);
                 let label = if r.id.starts_with("tv-") { format!("{} {}", r.title, crate::episodes::se_label(&r.id, &ep)) } else { r.title.clone() };

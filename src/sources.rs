@@ -251,7 +251,7 @@ pub fn table(names: &[String]) -> Vec<(String, Option<Stat>, Option<f64>)> {
 
 pub fn print_table(title: &str, names: &[String]) {
     println!("\x1b[1m{title}\x1b[0m  (asked in this order; fastest reliable first)");
-    println!("  {:<16} {:>8} {:>6} {:>6} {:>6} {:>7}  {}", "source", "avg", "ok", "miss", "fail", "quality", "last used");
+    println!("  {:<16} {:>8} {:>6} {:>6} {:>6} {:>7}  last used", "source", "avg", "ok", "miss", "fail", "quality");
     for (i, (n, s, sc)) in table(names).iter().enumerate() {
         let s = s.clone().unwrap_or_default();
         let avg = if s.ok > 0 { format!("{:.1}s", s.ms / 1000.0) } else { "-".into() };

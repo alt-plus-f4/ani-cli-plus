@@ -470,7 +470,8 @@ fn episodes_to_play(spec: &str, list: &[String]) -> Vec<String> {
         return list.to_vec();
     }
     if s.contains(',') {
-        return s.split(',').filter(|e| list.iter().any(|x| x == e)).map(str::to_string).collect();
+        // "1, 3" and "01,02" too: each part is trimmed and matched like a range bound, then spelled as the list does
+        return s.split(',').filter_map(|e| list.iter().find(|x| util::same_ep(x, e.trim())).cloned()).collect();
     }
     let first = list.first().cloned().unwrap_or_default();
     let last = list.last().cloned().unwrap_or_default();
@@ -689,6 +690,9 @@ fn main() {
 
     let spec = ep.filter(|e| !e.is_empty()).unwrap_or_else(|| die("Invalid episode selection"));
     let eps = episodes_to_play(&spec, &episodes::nums(&ctx.list));
+    if eps.is_empty() {
+        die(&format!("No episode matches '{spec}'"));
+    }
     let n = eps.len();
     if ctx.player == "download" {
         // one by one; an episode without a stream doesn't stop the rest
@@ -715,4 +719,17 @@ fn main() {
         player::play_episode(&mut ctx, e, i + 1 < n);
     }
     let _ = a.exit_after_play;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::episodes_to_play;
+
+    #[test]
+    fn comma_lists_trim_and_match_like_ranges() {
+        let list: Vec<String> = ["1", "2", "3", "4"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(episodes_to_play("1, 3", &list), ["1", "3"]);
+        assert_eq!(episodes_to_play("01,02", &list), ["1", "2"]);
+        assert!(episodes_to_play("9,10", &list).is_empty());
+    }
 }

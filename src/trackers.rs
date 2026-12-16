@@ -80,13 +80,7 @@ fn save_tokens(v: &Value) -> bool {
     }
     let exp = util::now() as i64 + v["expires_in"].as_i64().unwrap_or(3600) - 60;
     let o = json!({ "access_token": v["access_token"], "refresh_token": v["refresh_token"], "expires_at": exp });
-    let ok = write_atomic(&cfg().mal_file, &(o.to_string() + "\n"));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&cfg().mal_file, std::fs::Permissions::from_mode(0o600));
-    }
-    ok
+    util::write_private(&cfg().mal_file, &(o.to_string() + "\n"))
 }
 
 fn token_request(extra: &[(&str, &str)]) -> Value {
@@ -152,7 +146,7 @@ pub fn mal_login_url() -> Result<String, String> {
     }
     let verifier = util::random_string(96, b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789");
     let state = util::random_string(12, b"abcdefghijklmnopqrstuvwxyz0123456789");
-    write_atomic(&c.hist_dir.join("mal.verifier"), &verifier);
+    util::write_private(&c.hist_dir.join("mal.verifier"), &verifier);
     let mut url = format!("https://myanimelist.net/v1/oauth2/authorize?response_type=code&client_id={}&code_challenge={verifier}&code_challenge_method=plain&state={state}", c.mal_client_id);
     if !c.mal_redirect.is_empty() {
         url.push_str(&format!("&redirect_uri={}", c.mal_redirect));
@@ -201,12 +195,7 @@ pub fn anilist_token_set(tk: &str) -> Result<(), String> {
     if tk.is_empty() {
         return Err("No token given".into());
     }
-    write_atomic(&cfg().al_file, tk);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&cfg().al_file, std::fs::Permissions::from_mode(0o600));
-    }
+    util::write_private(&cfg().al_file, tk);
     Ok(())
 }
 
@@ -239,20 +228,25 @@ pub fn mal_set_progress(mal: &str, count: i64, force: bool) {
 
 /// your whole MAL list (or one status), following the paging; cached 5 minutes
 pub fn mal_list(status: &str) -> Value {
-    let auth = mal_auth();
     let f = cfg().c(&format!("mal/list.{status}.json"));
     if !cfg().mal_fresh && fresh(&f, 5) {
         if let Some(v) = util::read(&f).and_then(|s| serde_json::from_str(&s).ok()) {
             return v;
         }
     }
+    // after the cache check: a cached list needs no token (and no token refresh over the network)
+    let auth = mal_auth();
     let mut url = format!("{MAL_API}/users/@me/animelist?limit=1000&fields=list_status{{status,score,num_episodes_watched,updated_at,comments}},num_episodes,mean,main_picture");
     if status != "all" {
         url.push_str(&format!("&status={status}"));
     }
     let mut out = Vec::new();
+    let mut complete = false;
     for _ in 0..20 {
         let v = http::get(&url).header("Authorization", &auth).timeout(20.0).json();
+        if v["data"].as_array().is_none() {
+            break; // a failed page: show what we have, but don't cache a cut-off list
+        }
         for d in v["data"].as_array().into_iter().flatten() {
             let (n, l) = (&d["node"], &d["list_status"]);
             out.push(json!({
@@ -264,11 +258,16 @@ pub fn mal_list(status: &str) -> Value {
         }
         match v["paging"]["next"].as_str() {
             Some(n) => url = n.to_string(),
-            None => break,
+            None => {
+                complete = true;
+                break;
+            }
         }
     }
     let v = Value::Array(out);
-    write_atomic(&f, &(v.to_string() + "\n"));
+    if complete {
+        write_atomic(&f, &(v.to_string() + "\n"));
+    }
     v
 }
 
@@ -327,12 +326,7 @@ pub fn anilist_login() -> ! {
     if tk.is_empty() {
         die("No token given");
     }
-    write_atomic(&cfg().al_file, &tk);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&cfg().al_file, std::fs::Permissions::from_mode(0o600));
-    }
+    util::write_private(&cfg().al_file, &tk);
     info("Saved. Watched episodes will be synced to AniList.");
     std::process::exit(0)
 }

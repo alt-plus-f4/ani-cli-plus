@@ -5,7 +5,7 @@
 //! Reading your diary / watchlist keeps using the public pages (letterboxd.rs), which need no key.
 
 use crate::config::{cfg, die, info, var, CINE_AGENT};
-use crate::util::{self, vstr, write_atomic};
+use crate::util::{self, vstr};
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
@@ -60,12 +60,7 @@ fn token_request(pairs: &[(&str, &str)]) -> Result<Value, String> {
 
 fn save(v: &Value) {
     let exp = util::now() as i64 + v["expires_in"].as_i64().unwrap_or(3600) - 60;
-    write_atomic(&token_file(), &(json!({ "access_token": v["access_token"], "refresh_token": v["refresh_token"], "expires_at": exp }).to_string() + "\n"));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(token_file(), std::fs::Permissions::from_mode(0o600));
-    }
+    util::write_private(&token_file(), &(json!({ "access_token": v["access_token"], "refresh_token": v["refresh_token"], "expires_at": exp }).to_string() + "\n"));
 }
 
 fn token() -> Result<String, String> {

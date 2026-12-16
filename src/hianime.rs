@@ -13,6 +13,11 @@ fn fetch(url: &str, referer: &str, timeout: f64) -> String {
     }
 }
 
+/// fetch for stream(): a failed request is None (the caller tries another source), not the end of the program
+fn fetch_opt(url: &str, referer: &str, timeout: f64) -> Option<String> {
+    http::get(url).referer(referer).timeout(timeout).send().ok().filter(|r| r.ok()).map(|r| r.body)
+}
+
 /// like fetch, but a dead host returns None instead of exiting (continue watching skips it)
 fn try_fetch(url: &str, timeout: f64) -> Option<String> {
     http::get(url).timeout(timeout).text()
@@ -24,7 +29,8 @@ pub fn search(q: &str) -> Result<Vec<Row>, String> {
     if fresh(&f, 60) {
         return Ok(crate::model::rows_from(&util::read(&f).unwrap_or_default()));
     }
-    let page = fetch(&format!("{HIANIME}/search?keyword={key}"), "", 10.0);
+    // encoded: a title with & or # used to cut the query short
+    let page = fetch(&format!("{HIANIME}/search?keyword={}", util::uri(q)), "", 10.0);
     if page.to_lowercase().contains("<title>just a moment") {
         return Err("Blocked by cloudflare.".into());
     }
@@ -95,7 +101,7 @@ fn deobfuscate(blob: &str) -> String {
 
 pub fn stream(eps: &[Ep], ep: &str, mode: &str) -> Option<Stream> {
     let key = eps.iter().find(|e| e.num == ep)?.key.clone();
-    let servers = fetch(&format!("{HIANIME}/api/theme/episode/servers?episodeId={key}"), "", 10.0).replace("\\\"", "\"");
+    let servers = fetch_opt(&format!("{HIANIME}/api/theme/episode/servers?episodeId={key}"), "", 10.0)?.replace("\\\"", "\"");
     // only the ZokoAnime embed is understood, the other servers use other players
     let item = servers.split("server-item").find(|s| s.contains(&format!("data-type=\"{mode}\"")) && s.contains("data-server-name=\"ZokoAnime\""))?;
     let embed = String::from_utf8_lossy(&util::b64_decode(between(item, "data-hash=\"", "\""))).into_owned();
@@ -105,16 +111,16 @@ pub fn stream(eps: &[Ep], ep: &str, mode: &str) -> Option<Stream> {
     let host_end = embed.find("://").map(|i| i + 3).and_then(|s| embed[s..].find('/').map(|j| s + j)).unwrap_or(embed.len());
     let referer = format!("{}/", &embed[..host_end]);
     let mal_id = between(&embed, "/mal/", "/").to_string();
-    let page = fetch(&embed, "", 10.0);
+    let page = fetch_opt(&embed, "", 10.0)?;
     let blob = between(&page, "window.__P=\"", "\"");
     if blob.is_empty() {
         return None;
     }
     let json = deobfuscate(blob);
-    let master = json.split("\"src\":\"").skip(1).map(|s| upto_quote(s)).filter(|s| s.contains(".m3u8")).last()?.to_string();
+    let master = json.split("\"src\":\"").skip(1).map(upto_quote).filter(|s| s.contains(".m3u8")).last()?.to_string();
     let subs = between(&json, "\"subtitles\":[", "}]");
     let sub = subs.split("},{").find(|s| s.contains("\"default\":true")).map(|s| between(s, "\"src\":\"", "\"").to_string()).unwrap_or_default();
-    let playlist = fetch(&master, &referer, 10.0);
+    let playlist = fetch_opt(&master, &referer, 10.0)?;
     let (links, audio) = parse_master(&playlist, &master);
     let mal_id = if mal_id.chars().all(|c| c.is_ascii_digit()) { mal_id } else { String::new() };
     (!links.is_empty()).then(|| Stream { links, audio, sub, referer, mal_id, note: "hianime".into(), ..Default::default() })

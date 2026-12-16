@@ -84,7 +84,9 @@ impl Req {
             Some(n) => reader.take(n).read_to_end(&mut buf),
             None => reader.take(64 << 20).read_to_end(&mut buf),
         };
-        if read.is_err() && buf.is_empty() {
+        // a body cut off midway is an error, not a short answer (JSON from it read as "doesn't have it"). With a
+        // limit (range probes) a partial body is what was asked for
+        if read.is_err() && (buf.is_empty() || limit.is_none()) {
             return Err("connection dropped".into());
         }
         Ok(Resp { status, body: String::from_utf8_lossy(&buf).into_owned(), url, size })
@@ -127,5 +129,5 @@ impl Req {
 
 fn short(e: &ureq::Error) -> String {
     let s = e.to_string();
-    s.split(':').last().unwrap_or(&s).trim().to_string()
+    s.split(':').next_back().unwrap_or(&s).trim().to_string()
 }

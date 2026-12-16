@@ -13,6 +13,11 @@ fn rows(path: &std::path::Path) -> Vec<Vec<String>> {
     util::lines(path).iter().filter(|l| !l.is_empty()).map(|l| l.split('\t').map(str::to_string).collect()).collect()
 }
 
+/// rows for a read-modify-write; None when the file exists but cannot be read (the write is then skipped)
+fn rows_rw(path: &std::path::Path) -> Option<Vec<Vec<String>>> {
+    Some(util::lines_for_edit(path)?.iter().filter(|l| !l.is_empty()).map(|l| l.split('\t').map(str::to_string).collect()).collect())
+}
+
 fn write_rows(path: &std::path::Path, r: &[Vec<String>]) {
     write_atomic(path, &r.iter().map(|x| x.join("\t") + "\n").collect::<String>());
 }
@@ -28,12 +33,13 @@ pub fn history() -> Vec<(String, String, String)> {
 
 /// the last watched episode of `id` in history
 pub fn last_watched(id: &str) -> Option<String> {
-    history().into_iter().filter(|h| h.1 == id).map(|h| h.0).last()
+    history().into_iter().filter(|h| h.1 == id).map(|h| h.0).next_back()
 }
 
 /// sets (or with None removes) the history entry of `id` without reordering
 pub fn history_set(id: &str, ep: Option<&str>) {
-    let r: Vec<Vec<String>> = rows(&cfg().histfile)
+    let Some(r) = rows_rw(&cfg().histfile) else { return };
+    let r: Vec<Vec<String>> = r
         .into_iter()
         .filter_map(|mut r| {
             if r.get(1).map(String::as_str) == Some(id) {
@@ -48,7 +54,8 @@ pub fn history_set(id: &str, ep: Option<&str>) {
 
 /// moves the entry to the end (the file stays ordered by recency) with `ep` as the last watched episode
 pub fn update_history(id: &str, ep: &str, title: &str) {
-    let mut r: Vec<Vec<String>> = rows(&cfg().histfile).into_iter().filter(|r| r.get(1).map(String::as_str) != Some(id)).collect();
+    let Some(r) = rows_rw(&cfg().histfile) else { return };
+    let mut r: Vec<Vec<String>> = r.into_iter().filter(|r| r.get(1).map(String::as_str) != Some(id)).collect();
     r.push(vec![ep.into(), id.into(), title.into()]);
     write_rows(&cfg().histfile, &r);
 }
@@ -81,7 +88,8 @@ pub fn progress_get(id: &str, ep: &str) -> Option<u64> {
 
 /// keeps a single row per show; None removes it
 pub fn progress_set(id: &str, ep: &str, pos: Option<(&str, &str)>) {
-    let mut r: Vec<Vec<String>> = rows(&cfg().progressfile).into_iter().filter(|r| r.first().map(String::as_str) != Some(id)).collect();
+    let Some(r) = rows_rw(&cfg().progressfile) else { return };
+    let mut r: Vec<Vec<String>> = r.into_iter().filter(|r| r.first().map(String::as_str) != Some(id)).collect();
     if let Some((p, d)) = pos {
         r.push(vec![id.into(), ep.into(), p.into(), d.into()]);
     }
@@ -97,7 +105,8 @@ pub fn watched_del(id: &str, ep: &str) {
     if !f.exists() {
         return;
     }
-    let r: Vec<Vec<String>> = rows(f).into_iter().filter(|r| !(r.len() >= 2 && r[0] == id && r[1] == ep)).collect();
+    let Some(r) = rows_rw(f) else { return };
+    let r: Vec<Vec<String>> = r.into_iter().filter(|r| !(r.len() >= 2 && r[0] == id && r[1] == ep)).collect();
     write_rows(f, &r);
 }
 
@@ -110,7 +119,7 @@ pub fn watched_add(id: &str, ep: &str) {
 pub fn migrate_id(old: &str, new: &str) {
     let c = cfg();
     for (f, col) in [(&c.histfile, 1), (&c.watchedfile, 0), (&c.progressfile, 0), (&c.notifiedfile, 0)] {
-        let r = rows(f);
+        let Some(r) = rows_rw(f) else { continue };
         if r.is_empty() {
             continue;
         }
@@ -150,7 +159,7 @@ pub fn remap_legacy(id: &str, title: &str) -> String {
 
 /// history entries without a provider prefix (ani-cli 4) go to a backup file
 pub fn backup_old_hist() {
-    let r = rows(&cfg().histfile);
+    let Some(r) = rows_rw(&cfg().histfile) else { return };
     let (keep, old): (Vec<_>, Vec<_>) = r.into_iter().partition(|x| x.get(1).map(|i| i.contains('-')).unwrap_or(false));
     if old.is_empty() {
         return;
@@ -166,15 +175,32 @@ pub fn backup_old_hist() {
 /// continue watching: most recent first, only shows with something left; episode lists are looked at in parallel.
 /// hint = "next: ep 209 · resume at 3:46 (watched 207)", eps column = the next episode
 pub fn history_rows() -> Vec<Row> {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
     let h = history();
-    let out: Vec<Option<Row>> = std::thread::scope(|s| {
-        let hs: Vec<_> = h.iter().map(|(ep, id, title)| s.spawn(move || history_row(ep, id, title))).collect();
-        hs.into_iter().map(|x| x.join().ok().flatten()).collect()
+    // read once for every row, not once per thread
+    let prog = rows(&cfg().progressfile);
+    // a small pool, not one thread per entry: a long history used to start hundreds of requests at once
+    let next = AtomicUsize::new(0);
+    let out: Vec<Mutex<Option<Row>>> = h.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..h.len().min(12) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((ep, id, title)) = h.get(i) else { break };
+                let r = history_row(ep, id, title, &prog);
+                if let Ok(mut o) = out[i].lock() {
+                    *o = r;
+                }
+            });
+        }
     });
-    out.into_iter().rev().flatten().collect()
+    out.into_iter().rev().filter_map(|m| m.into_inner().ok().flatten()).collect()
 }
 
-fn history_row(hep: &str, id: &str, title: &str) -> Option<Row> {
+fn history_row(hep: &str, id: &str, title: &str, prog: &[Vec<String>]) -> Option<Row> {
     let c = cfg();
     if prov_of(id) == "hianime" {
         // hianime.at no longer answers on some networks and each try costs a timeout: after one failure these
@@ -183,7 +209,8 @@ fn history_row(hep: &str, id: &str, title: &str) -> Option<Row> {
         if fresh(&dead, 60) {
             return None;
         }
-        if crate::hianime::episodes(id, false, 4.0).is_empty() {
+        // a list cached within the continue-watching window (6 h) needs no network check
+        if !fresh(&c.c(&format!("eps/{id}")), 360) && crate::hianime::episodes(id, false, 4.0).is_empty() {
             write_atomic(&dead, &format!("{}\n", util::now()));
             return None;
         }
@@ -191,7 +218,7 @@ fn history_row(hep: &str, id: &str, title: &str) -> Option<Row> {
     let list = episodes::nums(&episodes::list(id, Mode::Stale, title)?);
     let mut next = episodes::neighbour(id, &list, hep, false)?;
     let poster = util::read(&c.c(&format!("items/{id}.tsv"))).and_then(|l| l.lines().next().map(|l| l.split('\t').nth(2).unwrap_or("").to_string())).unwrap_or_default();
-    let prog = rows(&c.progressfile).into_iter().find(|r| r.len() >= 4 && r[0] == id);
+    let prog = prog.iter().find(|r| r.len() >= 4 && r[0] == id);
     let hint = if id.starts_with("mv-") {
         match prog.filter(|r| fnum(&r[2]) > 30.0) {
             Some(r) => format!("movie · resume at {}", mmss(fnum(&r[2]))),
@@ -268,17 +295,20 @@ pub fn episodes_json(id: &str) -> Value {
 pub fn mark(id: &str, ep: &str, upto: bool, undo: bool, mal: &str) -> Value {
     let all = episodes::list(id, Mode::Normal, "").map(|l| episodes::nums(&l)).unwrap_or_default();
     let targets: Vec<String> = if upto { all.iter().filter(|e| fnum(e) <= fnum(ep)).cloned().collect() } else { vec![ep.to_string()] };
-    for e in &targets {
-        if undo {
-            watched_del(id, e);
-        } else {
-            watched_add(id, e);
+    // one read and one write for the whole set (--upto 1000 used to rewrite the file a thousand times)
+    let f = &cfg().watchedfile;
+    if let Some(r) = rows_rw(f) {
+        let hit = |x: &Vec<String>| x.len() >= 2 && x[0] == id && targets.contains(&x[1]);
+        let mut r: Vec<Vec<String>> = r.into_iter().filter(|x| !hit(x)).collect();
+        if !undo {
+            r.extend(targets.iter().map(|e| vec![id.to_string(), e.clone()]));
         }
+        write_rows(f, &r);
     }
     if let Some(hl) = last_watched(id) {
         if undo {
             if same_ep(&hl, ep) {
-                let prev = all.iter().filter(|e| fnum(e) < fnum(ep)).last().cloned().unwrap_or_default();
+                let prev = all.iter().rfind(|e| fnum(e) < fnum(ep)).cloned().unwrap_or_default();
                 history_set(id, if prev.is_empty() { None } else { Some(&prev) });
             }
         } else if fnum(ep) > fnum(&hl) {

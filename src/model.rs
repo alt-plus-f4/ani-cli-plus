@@ -174,7 +174,7 @@ pub fn parse_master(text: &str, base: &str) -> (Vec<(String, String)>, String) {
             }
         }
     }
-    links.sort_by(|a, b| b.0.cmp(&a.0));
+    links.sort_by_key(|x| std::cmp::Reverse(x.0));
     (links.into_iter().map(|(h, u)| (format!("{h}p"), u)).collect(), audio)
 }
 

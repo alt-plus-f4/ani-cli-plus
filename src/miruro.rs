@@ -1,7 +1,7 @@
 //! Miruro (the default anime provider). The site's SvelteKit data endpoints (<page>/__data.json) answer in the
 //! "devalue" format: one flat array where every value is an index into it.
 
-use crate::config::{cfg, die, var_or};
+use crate::config::{cfg, var_or};
 use crate::http;
 use crate::model::{parse_master, Alt, Ep, Row, Stream, SubCand};
 use crate::util::{self, fresh, hash_of, write_atomic};
@@ -241,9 +241,9 @@ pub fn episodes(id: &str, refresh: bool, title_hint: &str) -> Vec<Ep> {
     let al = id.trim_start_matches("miruro-");
     let mut rows: Vec<(String, bool, String)> = Vec::new();
     for _ in 0..2 {
-        let Some((body, _)) = watch(al, "1", title_hint) else {
-            die("Connection error: could not load the episode list from miruro")
-        };
+        // no die() here: this also runs in worker threads (notify, continue watching); an empty list lets
+        // episodes::list fall back to the cached one, and interactive callers report the error themselves
+        let Some((body, _)) = watch(al, "1", title_hint) else { return Vec::new() };
         let d = chunk(&body, "episodes");
         for e in d["episodes"].as_array().into_iter().flatten() {
             if e["number"].is_null() {
@@ -273,16 +273,32 @@ pub fn episodes(id: &str, refresh: bool, title_hint: &str) -> Vec<Ep> {
 /// stream hosts that failed in the last 30 minutes are tried last
 pub fn host_dead(host: &str) -> bool {
     let now = util::now();
-    util::lines(&cfg().c("miruro-dead")).iter().any(|l| {
-        let mut p = l.split_whitespace();
-        let t: u64 = p.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-        p.next() == Some(host) && now.saturating_sub(t) < 1800
-    })
+    // the file is read at most once a second, not once per candidate: a race asks this for every stream twice
+    let mut c = DEAD.lock().unwrap_or_else(|e| e.into_inner());
+    if c.as_ref().is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(1)) {
+        let rows = util::lines(&cfg().c("miruro-dead"))
+            .iter()
+            .filter_map(|l| {
+                let mut p = l.split_whitespace();
+                Some((p.next()?.parse().ok()?, p.next()?.to_string()))
+            })
+            .collect();
+        *c = Some((std::time::Instant::now(), rows));
+    }
+    c.as_ref().is_some_and(|(_, rows)| rows.iter().any(|(t, h): &(u64, String)| h == host && now.saturating_sub(*t) < 1800))
 }
+
+/// (when read, (time, host)) of the miruro-dead file
+type DeadCache = Option<(std::time::Instant, Vec<(u64, String)>)>;
+static DEAD: std::sync::Mutex<DeadCache> = std::sync::Mutex::new(None);
 
 pub fn dead_note(host: &str) {
     if host.is_empty() {
         return;
+    }
+    // seen by the next host_dead at once
+    if let Ok(mut c) = DEAD.lock() {
+        *c = None;
     }
     let f = cfg().c("miruro-dead");
     util::append(&f, &format!("{} {host}", util::now()));
@@ -433,11 +449,9 @@ pub fn stream(id: &str, ep: &str, mode: &str, title_hint: &str) -> Option<Stream
     let Some((body, show)) = watch(al, ep, title_hint) else {
         // Miruro is down or doesn't have it: ZokoAnime alone
         let (src, sub) = zk.join().ok().flatten().or_else(|| if known_mal.is_empty() { map_row(al).and_then(|r| zoko(&r[3], ep, mode)) } else { None })?;
-        let ok = http::get(&src).referer("https://zokoanime.video/").timeout(8.0).range(65536).text().is_some_and(|b| b.starts_with("#EXTM3U"));
-        if !ok {
-            return None;
-        }
-        let (links, audio) = parse_master(&http::get(&src).referer("https://zokoanime.video/").timeout(8.0).text().unwrap_or_default(), &src);
+        // one request: the master playlist is small, so fetch it whole and check it (was a range probe, then again)
+        let master = http::get(&src).referer("https://zokoanime.video/").timeout(8.0).text().filter(|b| b.starts_with("#EXTM3U"))?;
+        let (links, audio) = parse_master(&master, &src);
         let links = if links.is_empty() { vec![("1080p".to_string(), src.clone())] } else { links };
         return Some(Stream { links, audio, sub, referer: "https://zokoanime.video/".into(), note: "zokoanime".into(), ..Default::default() });
     };
@@ -576,7 +590,7 @@ pub fn stream(id: &str, ep: &str, mode: &str, title_hint: &str) -> Option<Stream
     } else {
         // media playlists, one url per quality
         let mut l: Vec<(u32, String)> = c.streams.iter().map(|(q, u)| (q.trim_end_matches('p').parse().unwrap_or(1080), u.clone())).collect();
-        l.sort_by(|a, b| b.0.cmp(&a.0));
+        l.sort_by_key(|x| std::cmp::Reverse(x.0));
         s.links = l.into_iter().map(|(q, u)| (format!("{q}p"), u)).collect();
     }
     (!s.links.is_empty()).then_some(s)

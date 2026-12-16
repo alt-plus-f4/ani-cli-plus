@@ -104,7 +104,7 @@ pub fn skip_filler_set(on: bool) {
 /// "0" that is not in the list = nothing watched yet (a movie that was opened but not finished): the first episode
 pub fn neighbour(id: &str, list: &[String], ep: &str, prev: bool) -> Option<String> {
     let fl: Vec<String> = if skip_filler_on() { meta(id).into_iter().filter(|m| m.1).map(|m| m.0).collect() } else { Vec::new() };
-    let ok = |e: &String| !fl.iter().any(|f| f == e);
+    let ok = |e: &String| !fl.iter().any(|f| same_ep(f, e));
     let at = list.iter().position(|e| same_ep(e, ep));
     match at {
         None if ep == "0" && !prev => list.iter().find(|e| ok(e)).cloned(),

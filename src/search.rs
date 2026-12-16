@@ -51,7 +51,7 @@ pub fn media_search(q: &str, media: &str) -> Result<Vec<Row>, String> {
                 };
                 all.push(((norm(&r.title) != nq) as u8, n, k, r));
             }
-            all.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+            all.sort_by_key(|a| (a.0, a.1, a.2));
             Ok(all.into_iter().map(|x| x.3).collect())
         }
         m => Err(format!("Unknown --media '{m}': use all, anime, cine, movies or series")),

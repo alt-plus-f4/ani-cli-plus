@@ -3,7 +3,7 @@
 //! still wins over the file, and the status says so.
 
 use crate::config::{conf_path, die, var};
-use crate::util::{self, write_atomic};
+use crate::util;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
@@ -92,14 +92,9 @@ pub fn set_json(arg: &str) -> Result<(), String> {
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    if !write_atomic(&path, &(lines.join("\n") + "\n")) {
-        return Err(format!("could not write {}", path.display()));
-    }
     // it holds API secrets
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    if !crate::util::write_private(&path, &(lines.join("\n") + "\n")) {
+        return Err(format!("could not write {}", path.display()));
     }
     Ok(())
 }

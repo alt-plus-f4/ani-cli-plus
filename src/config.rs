@@ -115,6 +115,8 @@ fn find_app_dir() -> Option<PathBuf> {
         }
     }
     if let Ok(exe) = env::current_exe() {
+        // Windows canonical paths use a verbatim prefix that some mpv scripts cannot join.
+        #[cfg(not(windows))]
         let exe = exe.canonicalize().unwrap_or(exe);
         let mut d = exe.parent().map(Path::to_path_buf);
         for _ in 0..4 {

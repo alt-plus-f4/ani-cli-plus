@@ -319,6 +319,10 @@ fn run_action(a: &Args, name: &str, v: &[String]) -> ! {
             std::process::exit(0)
         }
         "-l" | "--logview" => {
+            if cfg!(windows) {
+                print!("{}", util::read(&cfg().hist_dir.join("playback.log")).unwrap_or_default());
+                std::process::exit(0)
+            }
             let _ = if cfg!(target_os = "macos") {
                 std::process::Command::new("log").args(["show", "--predicate", "process == \"logger\""]).status()
             } else {
@@ -330,6 +334,7 @@ fn run_action(a: &Args, name: &str, v: &[String]) -> ! {
             println!("{VERSION}");
             std::process::exit(0)
         }
+        "-U" | "--update" if cfg!(windows) => die("Rebuild with build-windows.ps1 or replace the Windows release files."),
         "-U" | "--update" => die("Update by running the installer again: curl -fsSL https://raw.githubusercontent.com/alt-plus-f4/ani-cli-plus/main/install.sh | sh"),
         _ => usage(),
     }
@@ -364,8 +369,8 @@ fn doctor() -> ! {
     if trackers::anilist_token().is_some() { ok("AniList token present") } else { opt("AniList not connected (--anilist-login)") }
     if c.letterboxd_user.is_empty() { opt("ANI_CLI_LETTERBOXD_USER not set") } else { ok(&format!("Letterboxd: {}", c.letterboxd_user)) }
     if lbapi::logged_in() { ok("Letterboxd API signed in (finished movies are logged)") } else if lbapi::configured() { opt("Letterboxd API key set, not signed in (--letterboxd-login)") } else { opt("no Letterboxd API key (optional: ANI_CLI_LETTERBOXD_API_KEY / _SECRET)") }
-    if util::have("ffmpeg") { ok("ffmpeg (subtitle auto sync)") } else { opt("ffmpeg missing: no subtitle auto sync (brew install ffmpeg)") }
-    if util::have("fzf") { ok("fzf (pickers with previews)") } else { opt("fzf missing: numbered prompts instead (brew install fzf)") }
+    if util::have("ffmpeg") { ok("ffmpeg (subtitle auto sync)") } else { opt("ffmpeg missing: no subtitle auto sync") }
+    if util::have("fzf") { ok("fzf (pickers with previews)") } else { opt("fzf missing: numbered prompts instead") }
     println!("\nPaths\n  history  {}\n  cache    {}\n  config   {}", c.histfile.display(), c.cache.display(), c.conf_file.display());
     std::process::exit(0)
 }
@@ -524,6 +529,17 @@ fn next_ep_countdown(query: &str) -> ! {
 }
 
 fn main() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::*;
+        for stream in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let handle = GetStdHandle(stream);
+            let mut mode = 0;
+            if GetConsoleMode(handle, &mut mode) != 0 {
+                SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
+    }
     config::load_config_file();
     let a = parse();
     config::init(a.provider.clone(), a.fresh);

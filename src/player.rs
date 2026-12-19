@@ -342,8 +342,12 @@ pub fn play_episode(c: &mut Ctx, ep: &str, in_range: bool) {
     let mpv = is_mpv(&c.player);
     let wait = in_range || c.no_detach;
     let title = media_title(c, ep);
-    if var("ANI_CLI_LOG").as_deref() != Some("0") && which("logger").is_some() && !matches!(c.player.as_str(), "debug" | "download") {
-        let _ = Command::new("logger").args(["-t", "ani-cli", &format!("{} {ep}", c.title)]).status();
+    if var("ANI_CLI_LOG").as_deref() != Some("0") && !matches!(c.player.as_str(), "debug" | "download") {
+        if cfg!(windows) {
+            util::append(&cfg().hist_dir.join("playback.log"), &format!("{} {} {ep}", util::stamp(), c.title));
+        } else if which("logger").is_some() {
+            let _ = Command::new("logger").args(["-t", "ani-cli", &format!("{} {ep}", c.title)]).status();
+        }
     }
     let start = if mpv && c.resume { state::progress_get(&c.id, ep) } else { None };
     if let Some(s) = start {
@@ -655,9 +659,9 @@ fn play_neighbour(st: &Value, act: &str) {
 
 /// where downloads go: ANI_CLI_DOWNLOAD_DIR, else ~/Downloads/ani
 pub fn download_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
     match var("ANI_CLI_DOWNLOAD_DIR").filter(|d| !d.trim().is_empty()) {
-        Some(d) if d == "~" || d.starts_with("~/") => PathBuf::from(format!("{home}{}", &d[1..])),
+        Some(d) if d == "~" || d.starts_with("~/") || d.starts_with("~\\") => PathBuf::from(format!("{home}{}", &d[1..])),
         Some(d) => PathBuf::from(d),
         None => PathBuf::from(home).join("Downloads").join("ani"),
     }

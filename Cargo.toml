@@ -21,6 +21,9 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 # poster cards for the Raycast grid (ani --card-json): SVG drawn to PNG, Nunito built in
 resvg = { version = "0.45", default-features = false, features = ["text", "raster-images"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_SystemInformation"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

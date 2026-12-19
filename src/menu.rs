@@ -21,6 +21,13 @@ fn preview_on() -> bool {
 
 fn exe() -> String {
     let e = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "ani".into());
+    shell_path(&e)
+}
+
+fn shell_path(e: &str) -> String {
+    if cfg!(windows) {
+        return format!("\"{e}\"");
+    }
     format!("'{}'", e.replace('\'', "'\\''"))
 }
 
@@ -98,7 +105,7 @@ pub fn pick_results(rows: &[Row], media: &str) -> Option<Row> {
     let f = run_dir.join(format!("{}.rows", std::process::id()));
     let _ = std::fs::write(&f, crate::model::rows_tsv(rows, true));
     let _ = std::fs::write(util_state(&f), "all");
-    let fq = format!("'{}'", f.display().to_string().replace('\'', "'\\''"));
+    let fq = shell_path(&f.to_string_lossy());
     let mut c = base("All › ", "tab: all / anime / movies / series");
     c.args(["--bind", &format!("tab:transform-prompt({e} --_filter next {fq})+reload({e} --_filter rows {fq})", e = exe())]);
     c.args(["--bind", &format!("shift-tab:transform-prompt({e} --_filter prev {fq})+reload({e} --_filter rows {fq})", e = exe())]);

@@ -9,7 +9,7 @@
 -- Clicks are captured only over the panel, so the window can still be dragged anywhere else.
 
 local mp = require("mp")
-local opts = { skip = "", show = "", pop = "", load = "", dump = "" } -- show=1 keeps the panel up, pop=1 opens subtitles (for screenshots)
+local opts = { report = "", state = "", skip = "", show = "", pop = "", load = "", dump = "" } -- show=1 keeps the panel up, pop=1 opens subtitles (for screenshots)
 require("mp.options").read_options(opts, "ani")
 
 local C = {
@@ -358,11 +358,18 @@ end
 
 -- ---------------------------------------------------------------- auto sync to audio
 -- once per subtitle track the timing is matched to the speech in the audio (start_sync); the shift becomes sub-delay
+local windows = package.config:sub(1, 1) == "\\"
+local function temp_dir()
+    local dir = windows and (os.getenv("TEMP") or os.getenv("TMP")) or os.getenv("TMPDIR")
+    return ((dir or (windows and "." or "/tmp")):gsub("\\", "/"):gsub("/$", ""))
+end
+
 local function find_bin(names)
     local dirs = {}
-    for d in (os.getenv("PATH") or ""):gmatch("[^:]+") do dirs[#dirs + 1] = d end
+    for d in (os.getenv("PATH") or ""):gmatch(windows and "[^;]+" or "[^:]+") do dirs[#dirs + 1] = d end
     for _, d in ipairs({ "/opt/homebrew/bin", "/usr/local/bin", (os.getenv("HOME") or "") .. "/.cargo/bin" }) do dirs[#dirs + 1] = d end
     for _, n in ipairs(names) do
+        if windows then n = n .. ".exe" end
         for _, d in ipairs(dirs) do
             local f = io.open(d .. "/" .. n, "r")
             if f then f:close(); return d .. "/" .. n end
@@ -563,12 +570,15 @@ local function stop_listen()
     end
 end
 local function listen_sync(key, lines, decide)
-    local dir = (os.getenv("TMPDIR") or "/tmp"):gsub("/$", "")
-    if dir:find("[:,;%[%]'\\]") then dir = "/tmp" end -- the path sits in a filter graph
+    local dir = temp_dir()
+    if dir:find("[,;%[%]']") then
+        sync.state = "missing"
+        return mp.msg.warn("Unsupported temporary path for subtitle sync")
+    end
     local file = string.format("%s/ani-listen-%d-%d.txt", dir, mp.get_property_number("pid") or 0, os.time())
     local graph = "asplit=2[o][m];[m]aformat=channel_layouts=mono,highpass=f=300,lowpass=f=3000,aresample=4000,"
         .. "asetnsamples=n=400:p=0,astats=metadata=1:reset=1:measure_overall=RMS_level:measure_perchannel=none,"
-        .. "ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:direct=1:file=" .. file .. ",anullsink"
+        .. "ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:direct=1:file=" .. "'" .. file:gsub(":", "\\:") .. "',anullsink"
     if not mp.commandv("af", "add", "@anisync:lavfi=[" .. graph .. "]") then
         return mp.msg.warn("auto sync failed: mpv would not take the listening filter")
     end
@@ -694,7 +704,7 @@ local function start_sync()
         sync.state = "running"
         return listen_sync(key, lines, decide)
     end
-    local base = string.format("%s/ani-sync-%d-%d", (os.getenv("TMPDIR") or "/tmp"):gsub("/$", ""), mp.get_property_number("pid") or 0, os.time())
+    local base = string.format("%s/ani-sync-%d-%d", temp_dir(), mp.get_property_number("pid") or 0, os.time())
     local raw, emb = base .. ".raw", base .. ".srt"
     sync.tmp = { raw, emb }
     sync.state = "running"

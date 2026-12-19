@@ -131,7 +131,7 @@ pub fn open_url(url: &str) {
     let r = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(url).status()
     } else if cfg!(windows) {
-        std::process::Command::new("cmd").args(["/C", "start", "", url]).status()
+        std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).status()
     } else {
         std::process::Command::new("xdg-open").arg(url).status()
     };

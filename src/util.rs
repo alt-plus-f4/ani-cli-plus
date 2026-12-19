@@ -320,16 +320,43 @@ pub fn which(cmd: &str) -> Option<String> {
     if p.components().count() > 1 {
         return if p.exists() { Some(cmd.to_string()) } else { None };
     }
+    #[cfg(windows)]
+    if matches!(cmd, "mpv" | "vlc") {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let local = dir.join(format!("{cmd}.exe"));
+                if local.is_file() {
+                    return Some(local.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
     let exts: Vec<String> = if cfg!(windows) {
         std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".into()).split(';').map(|e| e.to_lowercase()).chain([String::new()]).collect()
     } else {
         vec![String::new()]
     };
-    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|d| !d.as_os_str().is_empty()) {
         for e in &exts {
             let f = dir.join(format!("{cmd}{e}"));
             if f.is_file() {
                 return Some(f.to_string_lossy().to_string());
+            }
+        }
+    }
+    #[cfg(windows)]
+    if matches!(cmd, "mpv" | "vlc") {
+        let rel = if cmd == "vlc" { r"VideoLAN\VLC\vlc.exe" } else { r"mpv\mpv.exe" };
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Some(root) = std::env::var_os(key) {
+                let mut dir = std::path::PathBuf::from(root);
+                if key == "LOCALAPPDATA" {
+                    dir.push("Programs");
+                }
+                let candidate = dir.join(rel);
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
             }
         }
     }

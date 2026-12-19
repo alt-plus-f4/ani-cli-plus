@@ -342,8 +342,12 @@ pub fn play_episode(c: &mut Ctx, ep: &str, in_range: bool) {
     let mpv = is_mpv(&c.player);
     let wait = in_range || c.no_detach;
     let title = media_title(c, ep);
-    if var("ANI_CLI_LOG").as_deref() != Some("0") && which("logger").is_some() && !matches!(c.player.as_str(), "debug" | "download") {
-        let _ = Command::new("logger").args(["-t", "ani-cli", &format!("{} {ep}", c.title)]).status();
+    if var("ANI_CLI_LOG").as_deref() != Some("0") && !matches!(c.player.as_str(), "debug" | "download") {
+        if cfg!(windows) {
+            util::append(&cfg().hist_dir.join("playback.log"), &format!("{} {} {ep}", util::stamp(), c.title));
+        } else if which("logger").is_some() {
+            let _ = Command::new("logger").args(["-t", "ani-cli", &format!("{} {ep}", c.title)]).status();
+        }
     }
     let start = if mpv && c.resume { state::progress_get(&c.id, ep) } else { None };
     if let Some(s) = start {
@@ -557,6 +561,30 @@ pub fn watcher(state_file: &Path) -> ! {
     std::process::exit(0)
 }
 
+// Lua text-mode reports use CRLF on Windows. An empty fourth field means Quit.
+fn parse_report(report: &str) -> (&str, &str, bool, Option<&str>) {
+    let mut fields = report.lines().next().unwrap_or_default().split('\t');
+    let pos = fields.next().unwrap_or_default();
+    let dur = fields.next().unwrap_or_default();
+    let eof = fields.next() == Some("1");
+    let action = fields.next().filter(|a| matches!(*a, "next" | "prev" | "autonext"));
+    (pos, dur, eof, action)
+}
+
+#[test]
+fn report_only_follows_explicit_navigation() {
+    for ending in ["\r\n", "\n", ""] {
+        for action in ["", "unknown", "next", "prev", "autonext"] {
+            let report = format!("12.5\t60.0\t0\t{action}{ending}");
+            let expected = if matches!(action, "" | "unknown") { None } else { Some(action) };
+            assert_eq!(parse_report(&report), ("12.5", "60.0", false, expected));
+        }
+    }
+    assert_eq!(parse_report("60\t60\t1\t\r\n"), ("60", "60", true, None));
+    assert_eq!(parse_report("60\t60\t1\tautonext\r\n").3, Some("autonext"));
+    assert_eq!(parse_report("12\t60\t0\r\n").3, None);
+}
+
 /// once the player has closed: position or watched, trackers, and with `follow` the next episode (n / b / auto-next)
 fn after_play(st: &Value, follow: bool) {
     let s = |k: &str| util::vstr(&st[k]);
@@ -578,11 +606,9 @@ fn after_play(st: &Value, follow: bool) {
     }
     let Some(r) = util::read(&report) else { return };
     let _ = std::fs::remove_file(&report);
-    let f: Vec<&str> = r.trim_end_matches('\n').split('\t').collect();
-    let g = |i: usize| f.get(i).copied().unwrap_or("").to_string();
-    let (pos, dur, eof, act) = (g(0), g(1), g(2) == "1", g(3));
-    if fnum(&dur) > 0.0 {
-        let pct = (fnum(&pos) * 100.0 / fnum(&dur)) as i64;
+    let (pos, dur, eof, act) = parse_report(&r);
+    if fnum(dur) > 0.0 {
+        let pct = (fnum(pos) * 100.0 / fnum(dur)) as i64;
         if eof || pct as f64 >= cfg().complete_pct {
             state::progress_set(&id, &ep, None);
             state::watched_add(&id, &ep);
@@ -607,11 +633,13 @@ fn after_play(st: &Value, follow: bool) {
                 crate::notify::notify_user(&format!("Finished {title}"), "Log it on Letterboxd", Some(&url));
             }
         } else {
-            state::progress_set(&id, &ep, Some((&pos, &dur)));
+            state::progress_set(&id, &ep, Some((pos, dur)));
         }
     }
-    if follow && !act.is_empty() {
-        play_neighbour(st, &act);
+    if follow {
+        if let Some(action) = act {
+            play_neighbour(st, action);
+        }
     }
 }
 
@@ -655,9 +683,9 @@ fn play_neighbour(st: &Value, act: &str) {
 
 /// where downloads go: ANI_CLI_DOWNLOAD_DIR, else ~/Downloads/ani
 pub fn download_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
     match var("ANI_CLI_DOWNLOAD_DIR").filter(|d| !d.trim().is_empty()) {
-        Some(d) if d == "~" || d.starts_with("~/") => PathBuf::from(format!("{home}{}", &d[1..])),
+        Some(d) if d == "~" || d.starts_with("~/") || d.starts_with("~\\") => PathBuf::from(format!("{home}{}", &d[1..])),
         Some(d) => PathBuf::from(d),
         None => PathBuf::from(home).join("Downloads").join("ani"),
     }

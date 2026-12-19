@@ -99,11 +99,30 @@ fn read_secret(prompt: &str) -> String {
     if let Some(t) = &tty {
         let _ = std::process::Command::new("stty").arg("-echo").stdin(t.try_clone().unwrap()).status();
     }
+    #[cfg(windows)]
+    use windows_sys::Win32::System::Console::*;
+    #[cfg(windows)]
+    let console = unsafe {
+        let handle = GetStdHandle(STD_INPUT_HANDLE);
+        let mut mode = 0;
+        if GetConsoleMode(handle, &mut mode) != 0 {
+            if SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) == 0 {
+                crate::config::die("Cannot hide password input");
+            }
+            Some((handle, mode))
+        } else {
+            None
+        }
+    };
     let mut s = String::new();
     let _ = std::io::stdin().lock().read_line(&mut s);
     #[cfg(unix)]
     if let Some(t) = &tty {
         let _ = std::process::Command::new("stty").arg("echo").stdin(t.try_clone().unwrap()).status();
+    }
+    #[cfg(windows)]
+    if let Some((handle, mode)) = console {
+        unsafe { SetConsoleMode(handle, mode); }
     }
     eprintln!();
     s.trim_end_matches(['\n', '\r']).to_string()
@@ -181,6 +200,14 @@ fn lid(id: &str) -> Option<String> {
     Some(code)
 }
 
+#[cfg(windows)]
+fn today() -> String {
+    let mut t = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t); }
+    format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
+}
+
+#[cfg(not(windows))]
 fn today() -> String {
     std::process::Command::new("date")
         .arg("+%F")

@@ -34,7 +34,20 @@ Installs the release with mpv, fzf and ffmpeg; `brew upgrade` updates it. The Ra
 the release workflow (`HOMEBREW_TAP_KEY`: a deploy key with write access to the tap), or by hand with
 `packaging/homebrew/update-formula.sh vX.Y.Z <tap clone>`.
 
-**Windows**: download `ani-cli-plus-x86_64-pc-windows-msvc.zip` from the
+**Windows from source**
+
+On a fresh clone, install Rust with the Windows C++ build tools, then run
+`powershell -NoProfile -ExecutionPolicy Bypass -File .\build-windows.ps1 -WithMpv`.
+The script tests and builds the CLI and puts the portable files in `target\windows`.
+Double-click `ani-cli-plus.cmd` to search, or run `.\ani-cli-plus.cmd --movies "Arrival"` in PowerShell.
+Use `.\ani-cli-plus.cmd -c` to continue watching and `.\ani-cli-plus.cmd --doctor` to check the setup.
+Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\test-windows.ps1` for an offline playback test after building with `-WithMpv`.
+The optional mpv download is pinned to the x64 Windows build and checked against its SHA-256 digest.
+Without it, the CLI looks for mpv or VLC on PATH and in standard installation folders.
+Optional tools on PATH include ffmpeg for subtitle sync and downloads, and fzf for interactive selection.
+Configuration lives in `%APPDATA%\ani-cli\config`. Set `ANI_CLI_LOG=0` to disable the local playback log.
+
+**Windows release**: download `ani-cli-plus-x86_64-pc-windows-msvc.zip` from the
 [latest release](https://github.com/alt-plus-f4/ani-cli-plus/releases/latest), unzip it somewhere (keep `ani.exe`,
 `ani.lua` and `mpv-ui` together), add that folder to your PATH and install mpv (`winget install mpv` or `scoop install mpv`).
 
@@ -291,4 +304,4 @@ Optional `~/.config/ani-cli/config` (`KEY=value` lines, read first; the environm
 - Both anime providers and the movie hosts scrape public websites, so they can break when the sites change.
 - Posters are not drawn in the terminal preview (text only); the planned app will have them (see [TODO.md](TODO.md)).
 - The Letterboxd API part could only be checked up to the sign-in (with a fake key the API answers "Signature invalid").
-- Windows builds are compiled and tested by CI; playback on Windows has not been tried on a real machine yet.
+- Windows playback uses mpv for the full interface. VLC supports basic playback only.

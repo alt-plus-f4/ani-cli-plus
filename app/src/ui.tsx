@@ -1,3 +1,4 @@
+import aniIcon from "./assets/ani-icon.png";
 import { createContext, useContext, useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { errorText, type Kind, type PlayOptions } from "./api";
 
@@ -59,35 +60,9 @@ export function useDebounced<T>(value: T, ms: number): T {
   return v;
 }
 
-// ---------------------------------------------------------------- the logo: two feathered wings around a play button
-const FEATHERS = [
-  "M28 31.5 C 32.5 29, 37 26.8, 42.5 26 C 39.5 30, 34.5 32.6, 29.5 33.4 Z",
-  "M27 29.5 C 31.5 24, 37.5 19.5, 45 16.8 C 42 22.6, 36 27.4, 29 31.4 Z",
-  "M25.8 27.6 C 29.5 19, 36.5 11.8, 44.5 7.8 C 42.6 15, 36.6 23, 28.4 29.8 Z",
-];
+// ---------------------------------------------------------------- the logo: the ani icon, the same picture as the app icon
 export function Logo({ size = 40 }: { size?: number }) {
-  return (
-    <svg width={size * 1.5} height={size} viewBox="3 8 42 28" aria-hidden="true">
-      <g transform="translate(0 1)">
-        {FEATHERS.map((d, i) => (
-          <path key={i} d={d} fill={["#89DCEB", "#74C7EC", "#89B4FA"][i]} />
-        ))}
-        <g transform="translate(48 0) scale(-1 1)">
-          {FEATHERS.map((d, i) => (
-            <path key={i} d={d} fill={["#F2CDCD", "#F5C2E7", "#CBA6F7"][i]} />
-          ))}
-        </g>
-        <path
-          d="M20 21.2 Q 20 19.4 21.6 20.3 L 30.2 25.4 Q 31.7 26.3 30.2 27.2 L 21.6 32.3 Q 20 33.2 20 31.4 Z"
-          fill="#CDD6F4"
-          stroke="#11111B"
-          strokeWidth="1.6"
-          strokeLinejoin="round"
-          paintOrder="stroke"
-        />
-      </g>
-    </svg>
-  );
+  return <img className="logo" src={aniIcon} width={size} height={size} alt="" aria-hidden="true" draggable={false} />;
 }
 
 // ---------------------------------------------------------------- icons (stroke, currentColor)

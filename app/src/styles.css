@@ -65,7 +65,7 @@ h2 { font-size: 22px; }
 .nav-scrim { position: absolute; inset: 0 0 -24px; background: linear-gradient(180deg, rgb(17 17 27 / 0.7), rgb(17 17 27 / 0)); pointer-events: none; opacity: 0; transition: opacity 0.2s; }
 .nav.scrolled .nav-scrim { opacity: 1; }
 .brand { display: flex; align-items: center; gap: 8px; font-size: 22px; font-weight: 900; letter-spacing: -0.02em; color: #fff; position: relative; background: none; border: 0; padding: 0; }
-.brand svg { filter: drop-shadow(0 6px 14px rgb(203 166 247 / 0.45)); }
+.brand .logo { filter: drop-shadow(0 6px 14px rgb(243 139 168 / 0.45)); }
 .nav-pill { display: flex; align-items: center; gap: 2px; padding: 6px; border-radius: 999px; }
 .nav-item { white-space: nowrap; display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 16px; border: 0; border-radius: 999px; background: transparent; color: var(--sub1); font-size: 14px; font-weight: 800; }
 .nav-item:hover { color: #fff; }
@@ -242,7 +242,7 @@ html.palette-window #root { height: 100%; }
 .rc-note { padding: 8px 12px; text-align: left; color: var(--yellow); font-size: 13px; }
 .rc-bar { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 40px; padding: 0 10px 0 14px; border-top: 1px solid rgb(205 214 244 / 0.1); background: rgb(17 17 27 / 0.28); font-size: 12.5px; }
 .rc-brand { display: flex; align-items: center; gap: 8px; color: var(--sub0); font-weight: 500; white-space: nowrap; }
-.rc-brand svg { width: 21px; height: 14px; }
+.rc-brand .logo { width: 16px; height: 16px; }
 .rc-actions { display: flex; align-items: center; gap: 10px; min-width: 0; overflow: hidden; }
 .rc-action { display: flex; align-items: center; gap: 4px; color: var(--sub0); font-weight: 500; white-space: nowrap; }
 .rc-action.primary { color: #fff; }
@@ -360,3 +360,5 @@ main > .screen, main > .hero { animation: rise 0.45s var(--ease) both; }
 .rc-menu-item svg { color: var(--sub0); }
 .rc-menu-item[aria-selected="true"] { background: rgb(205 214 244 / 0.12); }
 .rc-actions .rc-action:not(.primary) { font-weight: 400; }
+
+.logo { display: block; flex: none; border-radius: 50%; object-fit: cover; user-select: none; }

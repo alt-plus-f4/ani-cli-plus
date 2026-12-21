@@ -1,20 +1,39 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { api, backdropOf, kindOf, prefetch, ratingOf, warmRatings, type HistoryItem, type Result } from "../api";
-import { inGrid, label, useKeys } from "../keys";
+import { label, useKeys } from "../keys";
 import { Ambient, Art, Empty, Icon, KIND_COLOR, KIND_LABEL, PlayGlyph, SkeletonGrid, useApp, useAsync, useCacheTick } from "../ui";
 
 type TopFilter = "all" | "movies" | "series";
+
+/**
+ * The banner always shows Frieren. The anime entry comes from ani's own search (so Play and Details use the
+ * real source, with its sub and dub), with a wide backdrop instead of the portrait cover anime results carry.
+ */
+const FEATURED = {
+  query: "Frieren: Beyond Journey's End",
+  match: /^frieren[:\s]+beyond journey.s end$/i,
+  backdrop: "https://images.metahub.space/background/large/tt22248376/img",
+  fallback: {
+    id: "miruro-154587",
+    title: "Frieren: Beyond Journey’s End",
+    poster: "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587-qQTzQnEJJ3oB.jpg",
+    sub: "",
+    dub: "",
+    eps: "",
+    desc: "The adventure is over but life goes on for an elf mage just beginning to learn what living is all about.",
+    hint: "anime",
+    kind: "anime",
+  } as Result,
+};
+const pickFeatured = (rs?: Result[]) => rs?.find((r) => kindOf(r) === "anime" && FEATURED.match.test(r.title.trim()));
 
 export default function Home() {
   const { go, play } = useApp();
   const history = useAsync(() => api.history(), [], true, api.history.peek());
   const [filter, setFilter] = useState<TopFilter>("all");
   const top = useAsync(() => api.top(filter), [filter], true, api.top.peek(filter));
-  const featuredList = useAsync(() => api.top("all"), [], true, api.top.peek("all"));
-  const [index, setIndex] = useState(0);
-  const featured = (featuredList.data ?? []).slice(0, 5);
-  const hero = featured[index % Math.max(1, featured.length)];
-  const n = Math.max(1, featured.length);
+  const found = useAsync(() => api.search(FEATURED.query), [], true, api.search.peek(FEATURED.query));
+  const hero = pickFeatured(found.data) ?? FEATURED.fallback;
   const last = history.data?.[0];
   const historyIds = (history.data ?? []).slice(0, 8).map((h) => h.id).join();
   useEffect(() => warmRatings((history.data ?? []).slice(0, 8)), [historyIds]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -23,16 +42,7 @@ export default function Home() {
     space: () => (hero ? play(hero.id, hero.title, undefined, hero.poster) : false),
     i: () => (hero ? go({ name: "details", id: hero.id, title: hero.title, poster: hero.poster }) : false),
     r: () => (last ? play(last.id, last.title, undefined, last.poster) : false),
-    // arrows move the banner unless you are moving between cards
-    arrowleft: () => (inGrid() ? false : setIndex((i) => (i - 1 + n) % n)),
-    arrowright: () => (inGrid() ? false : setIndex((i) => (i + 1) % n)),
   });
-  // load every featured backdrop up front, so switching the banner never shows an empty frame
-  const featuredIds = featured.map((f) => f.id).join();
-  useEffect(() => {
-    for (const f of featured) new Image().src = backdropOf(f.id, f.poster);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [featuredIds]);
 
   return (
     <>
@@ -42,7 +52,7 @@ export default function Home() {
           { color: "#89B4FA", x: "70%", y: "75%", size: 680, opacity: 0.14 },
         ]}
       />
-      {hero ? <Hero item={hero} count={featured.length} index={index % featured.length} onIndex={setIndex} /> : <div className="hero skeleton" />}
+      <Hero item={hero} backdrop={FEATURED.backdrop} />
 
       <div className="screen" style={{ marginTop: -40 }}>
         <section className="section">
@@ -85,22 +95,25 @@ export default function Home() {
   );
 }
 
-function Hero({ item, count, index, onIndex }: { item: Result; count: number; index: number; onIndex: (i: number) => void }) {
+function Hero({ item, backdrop }: { item: Result; backdrop?: string }) {
   const { go, play } = useApp();
   const kind = kindOf(item);
-  const year = item.hint?.split("·")[1]?.trim();
+  const info = useAsync(() => api.info(item.title), [item.title], kind === "anime", api.info.peek(item.title));
+  const year = info.data?.seasonYear ?? item.hint?.match(/\b(19|20)\d{2}\b/)?.[0];
+  const eps = item.sub ? `SUB ${item.sub}${item.dub ? ` · DUB ${item.dub}` : ""}` : "";
   const open = () => go({ name: "details", id: item.id, title: item.title, poster: item.poster });
   return (
     <section className="hero" aria-label="Featured">
-      <div key={`bg-${item.id}`} className="hero-bg" style={{ backgroundImage: `url("${backdropOf(item.id, item.poster)}")` }} />
+      <div key={`bg-${item.id}`} className="hero-bg" style={{ backgroundImage: `url("${backdrop ?? backdropOf(item.id, item.poster)}")` }} />
       <div key={`body-${item.id}`} className="hero-body">
         <span className="g" style={{ alignSelf: "flex-start", padding: "7px 14px", borderRadius: 999, fontSize: 13, fontWeight: 800 }}>
-          <span style={{ color: "var(--yellow)" }}>#{index + 1}</span> trending {kind === "movie" ? "movie" : kind === "series" ? "series" : "anime"}
+          <span style={{ color: "var(--yellow)" }}>★</span> Featured {kind === "movie" ? "movie" : kind === "series" ? "series" : "anime"}
         </span>
         <h1>{item.title}</h1>
         <div className="row" style={{ gap: 18, fontSize: 14, fontWeight: 800 }}>
           <span style={{ color: KIND_COLOR[kind] }}>{KIND_LABEL[kind]}</span>
           {year && <span>{year}</span>}
+          {eps && <span style={{ color: "var(--sub1)" }}>{eps}</span>}
         </div>
         {item.desc && <p>{item.desc}</p>}
         <div className="row">
@@ -112,19 +125,6 @@ function Hero({ item, count, index, onIndex }: { item: Result; count: number; in
           </button>
         </div>
       </div>
-      {count > 1 && (
-        <div className="row" style={{ position: "absolute", right: 48, bottom: 82, gap: 8, zIndex: 1 }}>
-          {Array.from({ length: count }, (_, i) => (
-            <button
-              key={i}
-              aria-label={`Featured ${i + 1}`}
-              aria-pressed={i === index}
-              onClick={() => onIndex(i)}
-              style={{ width: i === index ? 28 : 10, height: 10, padding: 0, border: 0, borderRadius: 5, background: i === index ? "var(--text)" : "rgb(205 214 244 / 0.4)", transition: "width .2s" }}
-            />
-          ))}
-        </div>
-      )}
     </section>
   );
 }

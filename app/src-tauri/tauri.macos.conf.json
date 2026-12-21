@@ -1,0 +1,45 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "ani",
+        "width": 1280,
+        "height": 860,
+        "minWidth": 900,
+        "minHeight": 600,
+        "backgroundColor": "#11111B",
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "visible": false
+      },
+      {
+        "label": "palette",
+        "url": "index.html?palette",
+        "title": "ani search",
+        "width": 880,
+        "height": 560,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "center": true,
+        "shadow": true,
+        "visibleOnAllWorkspaces": true,
+        "windowEffects": {
+          "effects": [
+            "hudWindow",
+            "acrylic"
+          ],
+          "state": "active",
+          "radius": 14
+        }
+      }
+    ],
+    "macOSPrivateApi": true
+  }
+}

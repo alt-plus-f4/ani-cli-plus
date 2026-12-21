@@ -10,3 +10,8 @@ raycast/raycast-env.d.ts
 mpv-ui/fonts/SFNSRounded.ttf
 /target
 packaging/homebrew/ani-cli-plus.rb
+# desktop app build output
+app/node_modules
+app/dist
+app/src-tauri/target
+app/src-tauri/gen
